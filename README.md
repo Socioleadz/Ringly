@@ -81,9 +81,17 @@ Also set `USER_TZ` to your own time zone (e.g. `America/Chicago`, `Europe/London
 
 ## 3. Put it online so it works on your phone (free)
 
+[![Deploy to Render](https://render.com/images/deploy-to-render-button.svg)](https://render.com/deploy?repo=https://github.com/isolatedpeep/durcall-softphone)
+
+**Quick way:** make the Neon database (step 1 below), then click the button. Render reads
+`render.yaml` and asks you for each value — paste them there, nothing goes into GitHub.
+(If you want to change the code later, fork this repo first and deploy your fork instead.)
+
+**Step by step:**
+
 1. **Neon** (neon.tech): sign up, create a project, copy the **connection string**
    (`postgresql://…?sslmode=require`).
-2. Push your copy of this repo to your own GitHub (a **private** repo is fine).
+2. Fork this repo or push your copy to your own GitHub (a **private** repo is fine).
 3. **Render**: New → Blueprint → pick the repo (it reads `render.yaml`). Fill in `APP_PASSWORD`
    (pick a long one — it's your login), `DATABASE_URL` (from Neon) and the `SIGNALWIRE_*` values.
    **Don't skip `DATABASE_URL`**: without it the app falls back to Render's temporary disk and your
