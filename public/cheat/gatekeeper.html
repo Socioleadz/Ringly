@@ -1,0 +1,30 @@
+<!doctype html>
+<html lang="en">
+<head>
+<title>Gatekeeper — example script</title>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<style>
+  * { box-sizing: border-box; }
+  body { font-family: Arial, Helvetica, sans-serif; color: #1f2933; margin: 0; padding: 12px 12px 40px; }
+  .top { font-size: 13px; color: #52606d; font-weight: 700; letter-spacing: .05em; margin: 0 0 10px; }
+  .card { border-left: 8px solid; border-radius: 8px; padding: 9px 14px; margin: 0 0 9px; }
+  .tag { font-size: 12px; font-weight: 700; letter-spacing: .08em; margin: 0 0 3px; }
+  .say { font-size: 20px; font-weight: 700; line-height: 1.25; margin: 0; }
+  .note { font-size: 14px; margin: 4px 0 0; color: #3e4c59; }
+  .g { border-color: #2f9e5b; background: #eaf7ef; } .g .tag { color: #2f9e5b; }
+  .b { border-color: #2b6cb0; background: #e8f1fb; } .b .tag { color: #2b6cb0; }
+  .o { border-color: #dd7a1f; background: #fdf1e4; } .o .tag { color: #c2650f; }
+  .x { border-color: #7b8794; background: #f0f2f4; } .x .tag { color: #52606d; }
+  .foot { margin-top: 12px; text-align: center; font-size: 13px; color: #52606d; }
+</style>
+</head>
+<body>
+<p class="top">GATEKEEPER PICKS UP · EXAMPLE — REPLACE WITH YOUR OWN SCRIPT</p>
+<div class="card g"><p class="tag">OPEN</p><p class="say">Hi, it's [your name]. Is [first name] around?</p></div>
+<div class="card b"><p class="tag">"WHAT'S IT REGARDING?"</p><p class="say">[Answer honestly in one line.]</p></div>
+<div class="card o"><p class="tag">NOT IN</p><p class="say">No problem. When's a good time to catch him?</p><p class="note">Write the name + time in the call notes.</p></div>
+<div class="card x"><p class="tag">NOT PICKED UP</p><p class="say">Hang up. Mark No Answer. Next number.</p></div>
+<p class="foot">Edit public/cheat/gatekeeper.html to put your own lines here.</p>
+</body>
+</html>

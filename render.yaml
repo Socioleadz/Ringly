@@ -1,0 +1,33 @@
+# Render blueprint — one free web service. Data lives in a free Neon Postgres database
+# (DATABASE_URL), so Render restarting or sleeping the app never loses anything.
+services:
+  - type: web
+    name: durcall
+    runtime: node
+    plan: free
+    buildCommand: npm ci --omit=dev
+    startCommand: node server.js
+    healthCheckPath: /healthz
+    envVars:
+      - key: NODE_VERSION
+        value: "22"
+      - key: USER_TZ
+        value: America/New_York      # change to your time zone
+      - key: APP_PASSWORD          # what you type on the login screen — pick a long one
+        sync: false
+      - key: APP_SECRET            # signs the login cookie
+        generateValue: true
+      - key: APP_API_KEY           # lets your own scripts add contacts via the API
+        generateValue: true
+      - key: DATABASE_URL          # from Neon → Connection string
+        sync: false
+      - key: SIGNALWIRE_SPACE
+        sync: false
+      - key: SIGNALWIRE_PROJECT_ID
+        sync: false
+      - key: SIGNALWIRE_API_TOKEN
+        sync: false
+      - key: SIGNALWIRE_SUBSCRIBER
+        sync: false
+      - key: SIGNALWIRE_CALLER_ID
+        sync: false

@@ -1,0 +1,22 @@
+{
+  "name": "durcall",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Cold-calling softphone + CRM in one app (SignalWire WebRTC). Contacts, follow-ups, call history, recordings, scoreboard.",
+  "main": "server.js",
+  "scripts": {
+    "start": "node server.js",
+    "test": "node scripts/test.js"
+  },
+  "engines": {
+    "node": ">=20"
+  },
+  "license": "MIT",
+  "dependencies": {
+    "@electric-sql/pglite": "^0.2.17",
+    "dotenv": "^16.4.7",
+    "express": "^4.21.2",
+    "pg": "^8.13.1",
+    "web-push": "^3.6.7"
+  }
+}

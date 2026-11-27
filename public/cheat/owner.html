@@ -1,0 +1,31 @@
+<!doctype html>
+<html lang="en">
+<head>
+<title>Owner picks up — example script</title>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<style>
+  * { box-sizing: border-box; }
+  body { font-family: Arial, Helvetica, sans-serif; color: #1f2933; margin: 0; padding: 12px 12px 40px; }
+  .top { font-size: 13px; color: #52606d; font-weight: 700; letter-spacing: .05em; margin: 0 0 10px; }
+  .card { border-left: 8px solid; border-radius: 8px; padding: 9px 14px; margin: 0 0 9px; }
+  .tag { font-size: 12px; font-weight: 700; letter-spacing: .08em; margin: 0 0 3px; }
+  .say { font-size: 20px; font-weight: 700; line-height: 1.25; margin: 0; }
+  .note { font-size: 14px; margin: 4px 0 0; color: #3e4c59; }
+  .g { border-color: #2f9e5b; background: #eaf7ef; } .g .tag { color: #2f9e5b; }
+  .b { border-color: #2b6cb0; background: #e8f1fb; } .b .tag { color: #2b6cb0; }
+  .o { border-color: #dd7a1f; background: #fdf1e4; } .o .tag { color: #c2650f; }
+  .x { border-color: #7b8794; background: #f0f2f4; } .x .tag { color: #52606d; }
+  .foot { margin-top: 12px; text-align: center; font-size: 13px; color: #52606d; }
+</style>
+</head>
+<body>
+<p class="top">OWNER PICKS UP · EXAMPLE — REPLACE WITH YOUR OWN SCRIPT</p>
+<div class="card g"><p class="tag">OPEN</p><p class="say">Hey [first name], it's [your name]. Got a minute?</p><p class="note">Busy → "Can I call you back later today?"</p></div>
+<div class="card b"><p class="tag">ASK</p><p class="say">[One question about the problem you solve.]</p></div>
+<div class="card b"><p class="tag">OFFER</p><p class="say">[Your offer in one or two short lines.]</p></div>
+<div class="card o"><p class="tag">BOOK</p><p class="say">Today or tomorrow? → Morning or afternoon?</p></div>
+<div class="card x"><p class="tag">NOT PICKED UP</p><p class="say">Hang up. Mark No Answer. Next number.</p><p class="note">Voicemail: "Hi [first name], it's [your name]. I'll try you again [day], or call me at [your number]."</p></div>
+<p class="foot">Edit public/cheat/owner.html to put your own lines here.</p>
+</body>
+</html>
