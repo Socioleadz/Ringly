@@ -6,7 +6,8 @@
   "main": "server.js",
   "scripts": {
     "start": "node server.js",
-    "test": "node scripts/test.js"
+    "test": "node scripts/test.js && node scripts/test-providers.js",
+    "test:providers": "node scripts/test-providers.js"
   },
   "engines": {
     "node": ">=20"

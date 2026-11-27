@@ -1,7 +1,7 @@
 ﻿// Service worker: makes the app installable and opens instantly. The app shell is fetched
 // network-first (so updates land on the next open) with the cached copy as offline fallback.
 // API calls are never cached.
-const CACHE = 'durcall-v17';
+const CACHE = 'durcall-v18';
 const SHELL = ['/', '/index.html', '/app.css', '/app.js', '/manifest.webmanifest', '/icons/icon-192.png'];
 
 self.addEventListener('install', (e) => {

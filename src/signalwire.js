@@ -3,7 +3,7 @@
 /**
  * SignalWire — the browser signs in as one "Subscriber" with a short-lived token (2 h) that this
  * server mints using the Project ID + API token. The secrets never reach the browser.
- * Adapted from softphone/src/signalwire.claude.js; settings come from environment variables only.
+ * Settings come from environment variables only.
  *
  *   SIGNALWIRE_SPACE        your-space  or  your-space.signalwire.com
  *   SIGNALWIRE_PROJECT_ID

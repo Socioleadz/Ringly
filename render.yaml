@@ -21,6 +21,8 @@ services:
         generateValue: true
       - key: DATABASE_URL          # from Neon → Connection string
         sync: false
+      - key: PROVIDER             # signalwire | twilio | telnyx (empty = the one whose keys you fill in)
+        sync: false
       - key: SIGNALWIRE_SPACE
         sync: false
       - key: SIGNALWIRE_PROJECT_ID
@@ -30,4 +32,20 @@ services:
       - key: SIGNALWIRE_SUBSCRIBER
         sync: false
       - key: SIGNALWIRE_CALLER_ID
+        sync: false
+      - key: TWILIO_ACCOUNT_SID
+        sync: false
+      - key: TWILIO_API_KEY
+        sync: false
+      - key: TWILIO_API_SECRET
+        sync: false
+      - key: TWILIO_TWIML_APP_SID
+        sync: false
+      - key: TWILIO_CALLER_ID
+        sync: false
+      - key: TELNYX_API_KEY
+        sync: false
+      - key: TELNYX_CONNECTION_ID
+        sync: false
+      - key: TELNYX_CALLER_ID
         sync: false

@@ -7,7 +7,7 @@
  *   GET  /healthz                       uptime check (no login)
  *   GET  /api/me  POST /api/login|logout
  *   GET  /api/config                    caller IDs, settings, SDK url
- *   GET  /api/token                     SignalWire sign-in token for the browser
+ *   GET  /api/token                     phone sign-in token for the browser (SignalWire / Twilio / Telnyx)
  *   GET  /api/today                     today's call list (due follow-ups, then new prospects)
  *   ?trade=roofing|solar on today / contacts / calls / stats → that trade only
  *   /api/contacts[/:id]                 list / detail (with history) / create / edit / delete
@@ -28,7 +28,7 @@ const path = require('path');
 const express = require('express');
 const db = require('./src/db');
 const auth = require('./src/auth');
-const sw = require('./src/signalwire');
+const phone = require('./src/phone');
 const L = require('./src/logic');
 const { toContact, rowsFromCsv, tradeOf, TRADES } = require('./src/importer');
 
@@ -46,7 +46,7 @@ const bad = (res, msg, code = 400) => res.status(code).json({ error: msg });
 
 // ── settings ────────────────────────────────────────────────────────────────
 const DEFAULTS = {
-  caller_ids: process.env.SIGNALWIRE_CALLER_ID || '',
+  caller_ids: '', // filled from <PROVIDER>_CALLER_ID until you save your own list in Settings
   daily_target: '30',
   owner_goal: '30',
   record_mode: 'one-party', // off | one-party | ask
@@ -57,7 +57,7 @@ const DEFAULTS = {
 };
 async function settings() {
   const rows = await db.q('SELECT key, value FROM settings');
-  const s = { ...DEFAULTS, ...Object.fromEntries(rows.map((r) => [r.key, r.value])) };
+  const s = { ...DEFAULTS, caller_ids: phone.callerIdEnv(), ...Object.fromEntries(rows.map((r) => [r.key, r.value])) };
   return {
     callerIds: s.caller_ids.split(/[\s,;]+/).map((n) => n.replace(/[^\d+]/g, '')).filter((n) => n.length >= 8),
     dailyTarget: Math.max(1, parseInt(s.daily_target, 10) || 30),
@@ -79,24 +79,35 @@ app.post('/api/logout', auth.logout);
 // SignalWire webhooks (key in the URL instead of a login)
 app.use('/sw', inbound.router);
 app.all('/sw/tick', wrap(async (_req, res) => res.json({ ok: true, reminders: await push.tick() })));
+// Twilio: the TwiML App's Voice URL points here (shown in Settings); dials the number the browser asked for
+app.post('/sw/twilio-voice', wrap(async (req, res) => {
+  const b = req.body || {};
+  res.type('text/xml').send(phone.twilio.voiceTwiml(b.To, b.CallerId, (await settings()).callerIds));
+}));
 
 app.use('/api', auth.guard);
 
 // ── phone ───────────────────────────────────────────────────────────────────
-app.get('/api/config', wrap(async (_req, res) => {
-  res.json({ ...(await settings()), sdkUrl: sw.SDK_URL, phoneReady: sw.configured(), userTz: L.USER_TZ, stages: L.STAGES });
+app.get('/api/config', wrap(async (req, res) => {
+  res.json({
+    ...(await settings()), provider: phone.name(), providerLabel: phone.label(), sdkUrl: phone.sdkUrl(), phoneOpts: phone.browserOptions(),
+    phoneReady: phone.configured(), inbound: phone.inbound(),
+    twilioVoiceUrl: phone.name() === 'twilio' ? inbound.hook(req, 'twilio-voice') : '',
+    tickUrl: inbound.hook(req, 'tick'),
+    userTz: L.USER_TZ, stages: L.STAGES,
+  });
 }));
 
 app.get('/api/token', wrap(async (_req, res) => {
   try {
-    res.json(await sw.token());
+    res.json(await phone.token());
   } catch (e) {
     res.status(e.status || 502).json({ error: e.message });
   }
 }));
 
 app.get('/api/numbers', wrap(async (_req, res) => {
-  try { res.json(await sw.listNumbers()); } catch (e) { bad(res, e.message, 502); }
+  try { res.json(await phone.listNumbers()); } catch (e) { bad(res, e.message, 502); }
 }));
 
 // ── contacts ────────────────────────────────────────────────────────────────
@@ -355,11 +366,11 @@ app.patch('/api/calls/:id', wrap(async (req, res) => {
   res.json({ call: saved, contact });
 }));
 
-// 2026-11-25: was this outbound call really answered? (asks SignalWire's call log; read-only, free)
+// was this outbound call really answered? (SignalWire's call log; other providers → null = trust the browser)
 app.get('/api/call-answered', wrap(async (req, res) => {
-  const phone = String(req.query.phone || ''), since = String(req.query.since || '');
-  if (!/^\+\d{8,15}$/.test(phone) || isNaN(Date.parse(since))) return res.status(400).json({ error: 'phone and since are required' });
-  try { res.json(await sw.answered(phone, since)); } catch (e) { res.json(null); }
+  const num = String(req.query.phone || ''), since = String(req.query.since || '');
+  if (!/^\+\d{8,15}$/.test(num) || isNaN(Date.parse(since))) return res.status(400).json({ error: 'phone and since are required' });
+  try { res.json(await phone.answered(num, since)); } catch (e) { res.json(null); }
 }));
 
 app.get('/api/calls', wrap(async (req, res) => {
@@ -480,10 +491,11 @@ app.post('/api/push/test', wrap(async (_req, res) => res.json({ sent: await push
 
 // ── incoming calls: point the SignalWire numbers at this app ─────────────────
 app.post('/api/phone/inbound-setup', wrap(async (req, res) => {
+  if (!phone.inbound()) return bad(res, `Incoming calls are SignalWire-only for now (you're on ${phone.label()}).`);
   if (!/^https:/.test(inbound.base(req))) return bad(res, 'Do this from the online app (https), not the laptop copy.');
   try {
-    const ringTo = await sw.subscriberAddress();
-    const numbers = await sw.routeNumbersTo(inbound.hook(req, 'inbound'), inbound.hook(req, 'sms'));
+    const ringTo = await phone.signalwire.subscriberAddress();
+    const numbers = await phone.signalwire.routeNumbersTo(inbound.hook(req, 'inbound'), inbound.hook(req, 'sms'));
     res.json({ ok: true, numbers, ringTo });
   } catch (e) { bad(res, e.message, 502); }
 }));

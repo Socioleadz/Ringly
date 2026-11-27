@@ -1,7 +1,7 @@
 /* Softphone CRM — the whole front end (plain JS, no build step).
    Phone-style screens: Today · Contacts · Keypad · Recents · Stats, a contact page with the full
    history, an in-call screen and an "after the call" sheet that sets the next follow-up.
-   Calls go through SignalWire's browser SDK; everything else is the app's own /api. */
+   Calls go through the SignalWire, Twilio or Telnyx browser SDK; everything else is the app's own /api. */
 'use strict';
 
 // ── icons ─────────────────────────────────────────────────────────────────────
@@ -293,7 +293,7 @@ function renderToast() {
 }
 
 // ══════════════════════════════════════════════════════════════════════════════
-//  PHONE (SignalWire browser SDK v4)
+//  PHONE — SignalWire (browser SDK v4), Twilio (Voice JS SDK) or Telnyx (WebRTC SDK)
 // ══════════════════════════════════════════════════════════════════════════════
 let swMod = null, swClient = null, swCall = null, swLocal = null, swRemote = null, swSubs = [], swCancel = false;
 // 2026-11-17: the browser's noise filter (on by default) was making the voice muffled on calls
@@ -310,6 +310,8 @@ async function connectPhone() {
   S.phone = 'connecting'; renderTop();
   try {
     const t = await api('GET', '/api/token');
+    if (S.cfg.provider === 'twilio') return await connectTwilio(t);
+    if (S.cfg.provider === 'telnyx') return await connectTelnyx(t);
     if (!swMod) swMod = await import(S.cfg.sdkUrl);
     const { SignalWire } = swMod;
     if (swClient) { try { (swClient.disconnect || swClient.destroy).call(swClient); } catch (_) {} swClient = null; }
@@ -341,6 +343,118 @@ async function connectPhone() {
     S.phone = 'error'; renderTop();
     toast(e.message || 'Phone could not connect', 'error', 6000);
   }
+}
+
+// ── Twilio + Telnyx: small adapters so a call looks like a SignalWire call to the rest of the app ─
+function feed() {
+  let last, has = false; const fns = new Set();
+  return {
+    subscribe(fn) { fns.add(fn); if (has) fn(last); return { unsubscribe: () => fns.delete(fn) }; },
+    emit(v) { last = v; has = true; fns.forEach((f) => { try { f(v); } catch (e) { console.error(e); } }); },
+  };
+}
+function shimCall() {
+  return { status$: feed(), localStream$: feed(), remoteStream$: feed(), errors$: feed(), selfAudio: true, ended: false };
+}
+const sdkLoaded = {};
+function loadScript(url) {
+  if (sdkLoaded[url]) return sdkLoaded[url];
+  sdkLoaded[url] = new Promise((resolve, reject) => {
+    const el = document.createElement('script');
+    el.src = url; el.onload = resolve;
+    el.onerror = () => { delete sdkLoaded[url]; reject(new Error('The calling SDK could not load — check your connection')); };
+    document.head.appendChild(el);
+  });
+  return sdkLoaded[url];
+}
+function dropClient() {
+  if (!swClient) return;
+  try { (swClient.disconnect || swClient.destroy).call(swClient); } catch (_) {}
+  swClient = null;
+}
+
+async function connectTwilio(t) {
+  await loadScript(S.cfg.sdkUrl);
+  const Device = window.Twilio && window.Twilio.Device;
+  if (!Device) throw new Error('Twilio Voice SDK failed to load');
+  dropClient();
+  const opts = { codecPreferences: ['opus', 'pcmu'], logLevel: 'error', closeProtection: true };
+  if (S.cfg.phoneOpts && S.cfg.phoneOpts.edge) opts.edge = S.cfg.phoneOpts.edge;
+  const device = new Device(t.token, opts);
+  const client = {
+    device,
+    disconnect() { try { device.destroy(); } catch (_) {} },
+    async dial(phone, o) {
+      const call = await device.connect({ params: { To: phone, CallerId: (o && o.from) || '' } });
+      const A = shimCall();
+      A.raw = call;
+      A.hangup = () => call.disconnect();
+      A.sendDigits = (d) => call.sendDigits(d);
+      A.mute = (m) => call.mute(m);
+      const done = () => { if (!A.ended) { A.ended = true; A.status$.emit('disconnected'); } };
+      call.on('ringing', () => A.status$.emit('ringing'));
+      call.on('accept', () => {
+        A.localStream$.emit((call.getLocalStream && call.getLocalStream()) || null);
+        A.remoteStream$.emit((call.getRemoteStream && call.getRemoteStream()) || null);
+        A.status$.emit('connected');
+      });
+      call.on('disconnect', done); call.on('cancel', done); call.on('reject', done);
+      call.on('error', (e) => { A.errors$.emit({ fatal: true, error: e }); if (!A.ended) { A.ended = true; A.status$.emit('failed'); } });
+      A.status$.emit('connecting');
+      return A;
+    },
+  };
+  swClient = client;
+  device.on('error', (e) => { console.error('[twilio]', e); if (swClient === client && !S.call) { S.phone = 'error'; renderTop(); toast((e && e.message) || 'Twilio error', 'error', 6000); } });
+  device.on('tokenWillExpire', async () => { try { device.updateToken((await api('GET', '/api/token')).token); } catch (_) {} });
+  device.on('incoming', (call) => { try { call.reject(); } catch (_) {} }); // incoming calls are SignalWire-only for now
+  S.phone = 'ready'; renderTop(); // outbound calls don't need the device registered
+}
+
+async function connectTelnyx(t) {
+  await loadScript(S.cfg.sdkUrl);
+  const RTC = window.TelnyxWebRTC && window.TelnyxWebRTC.TelnyxRTC;
+  if (!RTC) throw new Error('Telnyx WebRTC SDK failed to load');
+  dropClient();
+  const rtc = new RTC({ login_token: t.token });
+  rtc.remoteElement = 'remoteMedia';
+  const calls = new Map();
+  const client = {
+    rtc,
+    disconnect() { try { rtc.disconnect(); } catch (_) {} },
+    async dial(phone, o) {
+      const opts = { destinationNumber: phone, audio: true, video: false };
+      if (o && o.from) opts.callerNumber = o.from;
+      const call = rtc.newCall(opts);
+      const A = shimCall();
+      A.raw = call;
+      A.hangup = () => call.hangup();
+      A.sendDigits = (d) => call.dtmf(d);
+      A.mute = (m) => (m ? call.muteAudio() : call.unmuteAudio());
+      calls.set(call.id, A);
+      A.status$.emit('connecting');
+      return A;
+    },
+  };
+  swClient = client;
+  rtc.on('telnyx.ready', () => { if (swClient === client && !S.call) { S.phone = 'ready'; renderTop(); } });
+  rtc.on('telnyx.error', (e) => {
+    console.error('[telnyx]', e);
+    if (swClient === client && !S.call) { S.phone = 'error'; renderTop(); toast((e && ((e.error && e.error.message) || e.message)) || 'Telnyx error', 'error', 6000); }
+  });
+  rtc.on('telnyx.socket.close', () => { if (swClient === client && S.phone === 'ready' && !S.call) { S.phone = 'connecting'; renderTop(); } });
+  rtc.on('telnyx.notification', (n) => {
+    if (!n || n.type !== 'callUpdate' || !n.call) return;
+    const call = n.call, A = calls.get(call.id), st = call.state;
+    if (!A) { if (call.direction === 'inbound' && st === 'ringing') { try { call.hangup(); } catch (_) {} } return; }
+    if (st === 'trying' || st === 'requesting' || st === 'new') A.status$.emit('connecting');
+    else if (st === 'early' || st === 'ringing') A.status$.emit('ringing');
+    else if (st === 'active') { A.localStream$.emit(call.localStream || null); A.remoteStream$.emit(call.remoteStream || null); A.status$.emit('connected'); }
+    else if (st === 'hangup' || st === 'destroy' || st === 'purge') { calls.delete(call.id); if (!A.ended) { A.ended = true; A.status$.emit('disconnected'); } }
+  });
+  rtc.connect();
+  clearTimeout(connectWatch);
+  connectWatch = setTimeout(() => { if (swClient === client && S.phone === 'connecting') { S.phone = 'error'; renderTop(); } }, 25000);
 }
 
 function pickFrom(contact) {
@@ -379,7 +493,7 @@ async function startCall(phone, contact, info = null) {
   try { wakeLock = navigator.wakeLock ? await navigator.wakeLock.request('screen') : null; } catch (_) { wakeLock = null; }
   swCancel = false;
   const opts = { audio: true, video: false, receiveAudio: true, receiveVideo: false };
-  if (S.call.from) opts.userVariables = { callerId: S.call.from, from: S.call.from };
+  if (S.call.from) { opts.userVariables = { callerId: S.call.from, from: S.call.from }; opts.from = S.call.from; }
   try {
     const call = await swClient.dial(phone, opts);
     wireCall(call);
@@ -389,7 +503,7 @@ async function startCall(phone, contact, info = null) {
     const intl = !/^\+1\d{10}$/.test(phone);
     toast(e && e.name === 'CallCreateError'
       ? (intl ? 'SignalWire blocks calls outside the US & Canada on this account.' : 'SignalWire refused this call — check the number.')
-      : (e.message || 'Call failed to start'), 'error', 7000);
+      : ((e && e.message) || `${S.cfg.providerLabel || 'The phone company'} refused this call`), 'error', 7000);
     endCall('failed');
   }
 }
@@ -404,6 +518,7 @@ function wireCall(call) {
   sub(call.remoteStream$, (st) => {
     swRemote = st || null;
     const el = $('#remoteMedia');
+    if (call.selfAudio) return; // Twilio / Telnyx play the call audio themselves (attaching it again would echo)
     if (el && st && el.srcObject !== st) { el.srcObject = st; el.muted = false; el.play().catch(() => toast('Tap the screen to hear the call', 'error')); }
   });
   sub(call.status$, (st) => {
@@ -413,7 +528,7 @@ function wireCall(call) {
     else if (st === 'disconnected' || st === 'failed' || st === 'destroyed') endCall(S.call.live ? 'done' : st === 'failed' ? 'failed' : 'noanswer');
   });
   sub(call.errors$, (ev) => {
-    console.error('[signalwire call]', ev);
+    console.error('[call]', ev);
     if (ev && ev.fatal) toast((ev.error && ev.error.message) || 'Call error', 'error', 6000);
   });
 }
@@ -516,6 +631,7 @@ function toggleMute() {
   const c = S.call; if (!c) return;
   c.muted = !c.muted;
   if (swLocal) swLocal.getAudioTracks().forEach((t) => { t.enabled = !c.muted; });
+  if (swCall && typeof swCall.mute === 'function') { try { swCall.mute(c.muted); } catch (e) { console.warn('[mute]', e); } }
   render();
 }
 
@@ -1645,7 +1761,8 @@ function settingsSheet(sh) {
   return `<h3>Settings</h3><p class="lead">Saved for this app on every device.</p>
     <label class="field"><span>Your calling numbers (one per line). Calls rotate between them, each prospect always sees the same one.</span>
       <textarea id="s_ids" class="input" data-m="sheet.v.callerIds">${esc(v.callerIds)}</textarea></label>
-    <button class="btn sm" style="margin:-4px 0 14px" data-a="loadNumbers">Fill in from my SignalWire account</button>
+    <button class="btn sm" style="margin:-4px 0 14px" data-a="loadNumbers">Fill in from my ${esc(S.cfg.providerLabel || 'SignalWire')} account</button>
+    ${S.cfg.twilioVoiceUrl ? `<div class="card pad" style="margin-bottom:14px"><div class="small muted" style="margin-bottom:6px">Twilio: paste this as the <b>Voice URL</b> (HTTP POST) of your TwiML App. It only works on the online (https) app.</div><code style="word-break:break-all;font-size:12px">${esc(S.cfg.twilioVoiceUrl)}</code></div>` : ''}
     <div class="grid2">
       <label class="field"><span>Calls per day target</span><input id="s_t" class="input" type="number" min="1" value="${esc(v.dailyTarget)}" data-m="sheet.v.dailyTarget"></label>
       <label class="field"><span>Owner talks goal</span><input id="s_g" class="input" type="number" min="1" value="${esc(v.ownerGoal)}" data-m="sheet.v.ownerGoal"></label>
@@ -1668,16 +1785,17 @@ function settingsSheet(sh) {
       ${S.pushOn
         ? '<div class="nexts"><span style="flex:1;font-weight:600;color:var(--green)">✓ On for this device</span><button class="btn sm" data-a="testPush">Send a test</button></div>'
         : '<button class="btn primary block" data-a="enablePush">Turn on notifications</button>'}
+      ${S.cfg.tickUrl && /^https:/.test(S.cfg.tickUrl) ? `<div class="small muted" style="margin-top:10px">On a free host that sleeps, have cron-job.org open this every 5 minutes so reminders still fire:</div><code style="word-break:break-all;font-size:12px">${esc(S.cfg.tickUrl)}</code>` : ''}
     </div>
     <div class="lbl">Incoming calls</div>
     <div class="card pad" style="margin-bottom:14px">
-      <div class="small muted" style="margin-bottom:10px">When someone calls your number, the app rings. Not answered → they hear this and can leave a voicemail.</div>
+      ${S.cfg.inbound === false ? `<p class="small muted" style="margin:0">Incoming calls, voicemail and texts work with SignalWire only for now. You're calling through ${esc(S.cfg.providerLabel)}.</p>` : `<div class="small muted" style="margin-bottom:10px">When someone calls your number, the app rings. Not answered → they hear this and can leave a voicemail.</div>
       <label class="field"><span>Voicemail greeting (read out by a computer voice)</span>
         <textarea id="s_gr" class="input" data-m="sheet.v.greeting" placeholder="Hi, you've reached Alex…">${esc(v.greeting)}</textarea></label>
       <label class="field"><span>Ring the app for</span><select id="s_rs" class="input" data-m="sheet.v.ringSeconds">
         ${[15, 20, 25, 30].map((n) => `<option value="${n}" ${Number(v.ringSeconds) === n ? 'selected' : ''}>${n} seconds</option>`).join('')}
       </select></label>
-      <button class="btn block" data-a="setupInbound">Send my number's calls + texts to this app</button>
+      <button class="btn block" data-a="setupInbound">Send my number's calls + texts to this app</button>`}
       ${sh.inboundMsg ? `<p class="small" style="margin:8px 2px 0">${esc(sh.inboundMsg)}</p>` : ''}
     </div>
     <label class="field"><span>Call script (shows on the call screen under "Script")</span>
@@ -1985,7 +2103,7 @@ const A = {
   async loadNumbers() {
     try {
       const nums = await api('GET', '/api/numbers');
-      if (!nums.length) return toast('No numbers found on the SignalWire account');
+      if (!nums.length) return toast(`No numbers found on the ${S.cfg.providerLabel || 'phone'} account`);
       S.sheet.v.callerIds = nums.map((n) => n.number).join('\n');
       render();
     } catch (e) { toast(e.message, 'error'); }

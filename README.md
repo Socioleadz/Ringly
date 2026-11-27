@@ -1,7 +1,8 @@
 # DurCall — a self-hosted cold-calling softphone + CRM
 
-One web app for making calls **and** tracking them. Calls go out from your browser over
-[SignalWire](https://signalwire.com) (WebRTC), and every call, note, follow-up and recording is saved
+One web app for making calls **and** tracking them. Calls go out from your browser (WebRTC) through
+your own [SignalWire](https://signalwire.com), [Twilio](https://twilio.com) or [Telnyx](https://telnyx.com)
+account — pick whichever you have — and every call, note, follow-up and recording is saved
 with the contact. It installs on your phone like an app, and your laptop and phone share the same data.
 
 Built with plain Node.js + Express, a Postgres database, and a no-framework frontend.
@@ -20,14 +21,15 @@ Then guide me through setting it up, following the README.
 
 How to guide me:
 - Start by asking: what computer I use (Windows / Mac / Linux), whether I want it only on my
-  laptop or also online on my phone, and whether I already have a SignalWire account.
+  laptop or also online on my phone, and which phone company I'll use: SignalWire, Twilio or Telnyx
+  (if I don't have one yet, help me pick using the README's comparison table).
 - Give me ONE small step at a time. Tell me exactly what to click or type, then wait until I
   say "done" or tell you what I see before giving the next step.
 - Assume I've never used a terminal. Explain where to type commands and what a normal result looks like.
 - When something fails, ask me to paste the exact error message, then fix it with me.
 
 Keep my accounts safe:
-- NEVER ask me to paste my API token, project ID, passwords or database link into this chat.
+- NEVER ask me to paste my API keys, tokens, secrets, SIDs, passwords or database link into this chat.
   Tell me which file or which website box to paste them into myself (my .env file, or Render's
   settings), and I'll tell you when it's done.
 - Remind me never to put real keys in .env.example, render.yaml, the README, or anything I upload to GitHub.
@@ -35,8 +37,10 @@ Keep my accounts safe:
 The order to follow:
 1. Install Node.js and get the code (git clone or "Download ZIP").
 2. npm install, then copy .env.example to .env.
-3. SignalWire: buy a number, find my Space, Project ID and an API token with the Voice scope,
-   and fill them into .env myself. Set USER_TZ to my time zone.
+3. Set up ONE phone company, following the README section for it ("2a SignalWire", "2b Twilio" or
+   "2c Telnyx"): buy a number, get the keys, fill them into .env myself, and set PROVIDER.
+   Set USER_TZ to my time zone. (Twilio needs the app online first, so for Twilio do step 5 before
+   the test call.)
 4. Run it (npm start, or "Start DurCall.bat" on Windows), open http://localhost:3100,
    check the green "Ready" dot, and make a test call to my own phone.
 5. (Optional) Put it online: Neon database, then the "Deploy to Render" button in the README,
@@ -73,21 +77,30 @@ The rules live in `src/logic.js` — change them to fit how you sell. The **Roof
 switch keeps separate lists apart (rename them in `public/app.js` to match your niches).
 
 Also included: call recording, a call script ("cheat sheet") you can open during a call
-(`public/cheat/*.html` — examples, put your own lines in), incoming calls + voicemail, push
+(`public/cheat/*.html` — examples, put your own lines in), incoming calls + voicemail (SignalWire), push
 notifications for call-backs, keyboard shortcuts on the laptop (number keys pick answers, Space/Enter
 calls, S skips, Esc stops).
 
 ## What you need
 
 - **Node.js 20+** — [nodejs.org](https://nodejs.org)
-- A **SignalWire** account with a phone number (pay-as-you-go, a few dollars gets you started)
+- An account with **one** of these, plus a phone number on it (all pay-as-you-go):
+
+  | | SignalWire | Twilio | Telnyx |
+  |---|---|---|---|
+  | Outbound calls from the app | ✅ | ✅ | ✅ |
+  | Incoming calls, voicemail, texts in the app | ✅ | — | — |
+  | Works on the laptop without going online | ✅ | — (needs the online app) | ✅ |
+  | Setup effort | easy | medium (TwiML App) | medium (SIP connection) |
+
+  Not sure? Pick **SignalWire** — it's the one every feature was built on.
 - Optional, to use it on your phone: free **Render** + **Neon** accounts (see below)
 
 ## 1. Run it on your laptop
 
 ```
-git clone <this repo>
-cd durcall
+git clone https://github.com/isolatedpeep/durcall-softphone.git
+cd durcall-softphone
 npm install
 cp .env.example .env      # Windows: copy .env.example .env
 ```
@@ -101,9 +114,14 @@ npm start                 → http://localhost:3100
 On Windows you can just double-click **Start DurCall.bat**. On the laptop no password is needed —
 only that computer can open it. Data is stored in `data/pg/` (created on first run).
 
-Run the tests with `npm test`.
+Run the tests with `npm test` (no phone account needed — the phone companies are faked).
 
-## 2. Get your SignalWire values
+## 2. Connect your phone company
+
+Fill in **one** block in `.env` (or on Render) and set `PROVIDER` to `signalwire`, `twilio` or
+`telnyx`. (If you leave `PROVIDER` empty, the app uses whichever one has its keys filled in.)
+
+### 2a. SignalWire
 
 In your SignalWire dashboard:
 
@@ -115,7 +133,43 @@ In your SignalWire dashboard:
 | `SIGNALWIRE_CALLER_ID` | The number you bought, as `+1XXXXXXXXXX` |
 | `SIGNALWIRE_SUBSCRIBER` | Leave empty — the app creates one for you |
 
+### 2b. Twilio
+
+Twilio sends each browser call to your app's **Voice URL**, so the app has to be online (step 3) for
+Twilio calls to work.
+
+1. **Buy a number:** Console → Phone Numbers → Buy a number (voice-capable).
+2. **API key:** Console → Account → API keys & tokens → **Create API key** (Standard). Copy the
+   **SID** (starts `SK`) and the **Secret** — the secret is shown only once.
+3. Put these on Render (or in `.env`): `PROVIDER=twilio`, `TWILIO_ACCOUNT_SID` (starts `AC`, on
+   the Console home page), `TWILIO_API_KEY`, `TWILIO_API_SECRET`, `TWILIO_CALLER_ID` (your number,
+   `+1XXXXXXXXXX`). Deploy.
+4. Open the online app → **Settings**. Copy the **Twilio Voice URL** shown there.
+5. **TwiML App:** Console → Voice → TwiML Apps → **Create**. Paste that URL as the **Voice Request
+   URL** (HTTP POST), save, and copy the App's SID (starts `AP`) into `TWILIO_TWIML_APP_SID`.
+   Redeploy.
+
+Good to know: a **trial** Twilio account can only call numbers you've verified in the Console, and
+calls to other countries need Voice → Settings → Geo permissions turned on. `TWILIO_EDGE` (optional)
+pins the nearest Twilio region, e.g. `ashburn`, `dublin`, `sydney`.
+
+### 2c. Telnyx
+
+1. **Buy a number:** Portal → Numbers → Search & Buy.
+2. **Outbound Voice Profile:** Portal → Voice → Outbound Voice Profiles → create one and tick the
+   countries you'll call.
+3. **SIP connection:** Portal → Voice → SIP Trunking → create a connection with **Credentials**
+   authentication, attach the Outbound Voice Profile, and assign your number to it. Copy the
+   connection's **ID**.
+4. **API key:** Portal → API Keys → create one.
+5. Fill in `PROVIDER=telnyx`, `TELNYX_API_KEY`, `TELNYX_CONNECTION_ID`, `TELNYX_CALLER_ID`
+   (`+1XXXXXXXXXX`). The app creates its own login under that connection the first time it starts.
+
+### For everyone
+
 Also set `USER_TZ` to your own time zone (e.g. `America/Chicago`, `Europe/London`).
+Then open the app: a **green dot** at the top means the phone is connected. Settings → **Fill in from
+my … account** pulls in your numbers.
 
 **Never commit your `.env`.** It's already in `.gitignore`.
 
@@ -133,7 +187,8 @@ Also set `USER_TZ` to your own time zone (e.g. `America/Chicago`, `Europe/London
    (`postgresql://…?sslmode=require`).
 2. Fork this repo or push your copy to your own GitHub (a **private** repo is fine).
 3. **Render**: New → Blueprint → pick the repo (it reads `render.yaml`). Fill in `APP_PASSWORD`
-   (pick a long one — it's your login), `DATABASE_URL` (from Neon) and the `SIGNALWIRE_*` values.
+   (pick a long one — it's your login), `DATABASE_URL` (from Neon), `PROVIDER` and the keys for **your** phone company
+   (leave the other companies' boxes empty).
    **Don't skip `DATABASE_URL`**: without it the app falls back to Render's temporary disk and your
    contacts vanish on the next restart.
 4. Open your `onrender.com` link on your phone → Share / ⋮ → **Add to Home Screen**.
@@ -147,7 +202,7 @@ The free Render plan sleeps after 15 minutes idle, so the first open after that 
   mobile, other_phones, city, state, timezone, website, linkedin_url, trade`.
 - From a script: `POST /api/import` with the header `x-api-key: <APP_API_KEY>`.
 
-## Incoming calls + voicemail
+## Incoming calls + voicemail (SignalWire only)
 
 On the online (https) app: Settings → **Send my number's calls + texts to this app**. Calls then ring
 the app for 20 seconds; if nobody answers, the caller hears your greeting (set it in Settings) and can
@@ -156,20 +211,24 @@ leave a voicemail. Missed calls, voicemails and texts show on Today.
 ## Notifications
 
 Settings → **Turn on notifications** on each device. iPhone needs iOS 16.4+ and the app added to the
-Home Screen. On Render's free plan, add a free cron-job.org job that opens
-`https://<your-app>/sw/tick?k=<key>` every 5 minutes so reminders fire while the app sleeps (the key is
-in any `/sw/` URL the app sets on your number in the SignalWire dashboard).
+Home Screen. On Render's free plan, add a free cron-job.org job that opens the **reminder URL**
+shown in Settings → Notifications (on the online app) every 5 minutes, so reminders fire while the app sleeps.
 
 ## Known limits
 
 - Calls only work while the app is open on screen. A locked phone can drop the call.
 - One line at a time (no parallel/predictive dialing).
 - Recordings are stored in the database (~0.25 MB per minute) — Neon's free 0.5 GB holds ~30 hours.
+- Incoming calls, voicemail and texts work with SignalWire only. On Twilio / Telnyx the app makes
+  calls only (incoming calls go wherever your number is set to send them in that company's dashboard).
+- "Did they really pick up?" is double-checked against SignalWire's call log; on Twilio / Telnyx the
+  app goes by what the browser saw.
 - SignalWire allows US + Canada calls by default; other countries need their International Services form.
+  Twilio and Telnyx have similar country switches (Geo permissions / Outbound Voice Profile).
 
 ## Keeping your keys safe
 
-Your SignalWire keys stay on **your** server. They're only used inside the server code; the browser
+Your phone-company keys (SignalWire, Twilio or Telnyx) stay on **your** server. They're only used inside the server code; the browser
 only ever gets a short-lived calling pass that expires by itself.
 
 - **Put keys only in `.env` (laptop) or Render's Environment page (online).** `.env` is in
@@ -179,9 +238,9 @@ only ever gets a short-lived calling pass that expires by itself.
 - **Set a long `APP_PASSWORD` on Render.** Without a password the app only opens on the computer
   running it; with one, every page needs a login (a few wrong tries and it pauses).
   Anyone who gets in can make calls on your account.
-- **Don't show your `.env` or SignalWire dashboard** in screenshots or videos.
-- **Keep a small balance on SignalWire** so a leaked key can't cost much.
-- **If a key leaks:** delete that token in SignalWire, make a new one, and update `.env` / Render.
+- **Don't show your `.env` or your phone company's dashboard** in screenshots or videos.
+- **Keep a small balance** on your phone-company account so a leaked key can't cost much.
+- **If a key leaks:** delete that key/token in the phone company's dashboard, make a new one, and update `.env` / Render.
   Changing `APP_PASSWORD` + `APP_SECRET` signs everyone out.
 
 ## Please call responsibly
