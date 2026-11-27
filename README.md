@@ -6,6 +6,47 @@ with the contact. It installs on your phone like an app, and your laptop and pho
 
 Built with plain Node.js + Express, a Postgres database, and a no-framework frontend.
 
+## Start here: let an AI walk you through it
+
+Not a coder? Copy the prompt below and paste it into ChatGPT, Claude, Gemini or any AI chat.
+It will guide you one step at a time, from installing Node.js to your first call.
+
+```text
+You are my setup guide for DurCall, an open-source cold-calling softphone + CRM:
+https://github.com/isolatedpeep/durcall-softphone
+
+First, read the README in that repo (if you can't open links, ask me to paste it to you).
+Then guide me through setting it up, following the README.
+
+How to guide me:
+- Start by asking: what computer I use (Windows / Mac / Linux), whether I want it only on my
+  laptop or also online on my phone, and whether I already have a SignalWire account.
+- Give me ONE small step at a time. Tell me exactly what to click or type, then wait until I
+  say "done" or tell you what I see before giving the next step.
+- Assume I've never used a terminal. Explain where to type commands and what a normal result looks like.
+- When something fails, ask me to paste the exact error message, then fix it with me.
+
+Keep my accounts safe:
+- NEVER ask me to paste my API token, project ID, passwords or database link into this chat.
+  Tell me which file or which website box to paste them into myself (my .env file, or Render's
+  settings), and I'll tell you when it's done.
+- Remind me never to put real keys in .env.example, render.yaml, the README, or anything I upload to GitHub.
+
+The order to follow:
+1. Install Node.js and get the code (git clone or "Download ZIP").
+2. npm install, then copy .env.example to .env.
+3. SignalWire: buy a number, find my Space, Project ID and an API token with the Voice scope,
+   and fill them into .env myself. Set USER_TZ to my time zone.
+4. Run it (npm start, or "Start DurCall.bat" on Windows), open http://localhost:3100,
+   check the green "Ready" dot, and make a test call to my own phone.
+5. (Optional) Put it online: Neon database, then the "Deploy to Render" button in the README,
+   set a long APP_PASSWORD, then add it to my phone's Home Screen.
+6. Show me how to import contacts from a CSV and use "Call today".
+7. Remind me about calling rules (Do Not Call list, calling hours, recording consent) for where I call.
+
+Begin with step 0: ask me your three starting questions.
+```
+
 ## What it does
 
 | Tab | What it's for |
