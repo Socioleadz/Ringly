@@ -10,7 +10,7 @@
  */
 
 // ── Stages ───────────────────────────────────────────────────────────────────
-const LIVE_STAGES = ['New', 'Trying', 'Talked', 'Leak Check', 'Client'];
+const LIVE_STAGES = ['New', 'Trying', 'Talked', 'Meeting', 'Client'];
 const DEAD_STAGES = ['Not interested', 'No response', 'Do not call'];
 const STAGES = [...LIVE_STAGES, ...DEAD_STAGES];
 const RANK = Object.fromEntries(LIVE_STAGES.map((s, i) => [s, i]));
@@ -95,7 +95,7 @@ function phoneKey(p) {
 // ── After a call ─────────────────────────────────────────────────────────────
 /**
  * Given the contact as it was and what happened on the call, return the contact fields to change.
- * d = { outcome, reached, result, when (ISO, for call-back / Leak Check), at (call time) }
+ * d = { outcome, reached, result, when (ISO, for call-back / Meeting), at (call time) }
  */
 function afterCall(contact, d, now = new Date()) {
   const up = { last_called_at: d.at || now.toISOString() };
@@ -111,7 +111,7 @@ function afterCall(contact, d, now = new Date()) {
   if (d.result === 'not_interested') return { ...up, stage: 'Not interested', next_at: null, next_kind: '', next_note: '' };
   if (d.result === 'client') return { ...up, stage: 'Client', next_at: null, next_kind: '', next_note: '', tries: 0 };
   if (d.result === 'leak') {
-    return { ...up, stage: 'Leak Check', leak_at: when, leak_done: false, next_at: when, next_kind: 'leak', next_note: 'Leak Check', tries: 0 };
+    return { ...up, stage: 'Meeting', leak_at: when, leak_done: false, next_at: when, next_kind: 'leak', next_note: 'Meeting', tries: 0 };
   }
   if (d.result === 'callback') {
     return {
@@ -126,7 +126,7 @@ function afterCall(contact, d, now = new Date()) {
   // returning a call/text from a client or a do-not-call number: the "they called you" reminder is
   // used up by this try, and their stage stays as it was
   if (theyReached(contact) && (stage === 'Client' || stage === 'Do not call')) return { ...up, next_at: null, next_kind: '', next_note: '' };
-  if (stage === 'Leak Check' || stage === 'Client') return up; // don't touch a booked/won contact
+  if (stage === 'Meeting' || stage === 'Client') return up; // don't touch a booked/won contact
   const tries = (contact.tries || 0) + 1;
   if (tries > RETRY_DAYS.length) return { ...up, tries, stage: 'No response', next_at: null, next_kind: '', next_note: '' };
   return {

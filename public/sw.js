@@ -21,7 +21,7 @@ self.addEventListener('fetch', (e) => {
   );
 });
 
-// Notifications from the server (call-backs, Leak Checks, missed calls, voicemails, new leads)
+// Notifications from the server (call-backs, Meetings, missed calls, voicemails, new leads)
 self.addEventListener('push', (e) => {
   let d = {};
   try { d = e.data ? e.data.json() : {}; } catch (_) { d = { title: 'DurCall', body: e.data ? e.data.text() : '' }; }

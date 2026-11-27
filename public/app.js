@@ -140,10 +140,10 @@ function toLocal(date, tz) {
   return `${p.year}-${p.month}-${p.day}T${p.hour}:${p.minute}`;
 }
 
-const STAGE_TAG = { New: 'blue', Trying: 'amber', Talked: 'purple', 'Leak Check': 'green', Client: 'green', 'Not interested': '', 'No response': '', 'Do not call': 'red' };
+const STAGE_TAG = { New: 'blue', Trying: 'amber', Talked: 'purple', 'Meeting': 'green', Client: 'green', 'Not interested': '', 'No response': '', 'Do not call': 'red' };
 const DEAD = ['Not interested', 'No response', 'Do not call'];
 const stageTag = (s) => `<span class="tag ${STAGE_TAG[s] || ''}">${esc(s)}</span>`;
-const KIND = { retry: 'Try again', callback: 'Call back', followup: 'Follow up', leak: 'Leak Check' };
+const KIND = { retry: 'Try again', callback: 'Call back', followup: 'Follow up', leak: 'Meeting' };
 const REACHED_TXT = { owner: 'Owner', gatekeeper: 'Gatekeeper', ai: 'AI receptionist', none: 'No one', noanswer: "Didn't pick up", wrong: 'Wrong number',
   menu: 'Phone menu', badline: "Bad line, couldn't hear", hungup: 'Hung up right away', disconnected: 'Number disconnected' };
 // answers where nobody actually talked with you (for the History "Talked" filter)
@@ -156,7 +156,7 @@ function linkedinUrl(c) {
   const q = [c.name, c.company].filter(Boolean).join(' ');
   return q ? 'https://www.linkedin.com/search/results/people/?keywords=' + encodeURIComponent(q) : '';
 }
-const RESULT_TXT = { none: '', callback: 'Call back set', leak: 'Leak Check booked', client: 'Became a client', not_interested: 'Not interested', nofit: 'No fit' };
+const RESULT_TXT = { none: '', callback: 'Call back set', leak: 'Meeting booked', client: 'Became a client', not_interested: 'Not interested', nofit: 'No fit' };
 
 // ── state ─────────────────────────────────────────────────────────────────────
 const S = {
@@ -703,7 +703,7 @@ function toggleRecord() {
 function startSession() {
   const t = S.today;
   if (!t) return;
-  // Leak Checks are appointments, not cold calls — they stay on the list as reminders only
+  // Meetings are appointments, not cold calls — they stay on the list as reminders only
   // 2026-11-20: with a plan for today, go down the plan in time order (skipping anyone already called)
   const planned = planLeft(t);
   const queue = planned.length ? planned.map((it) => it.id)
@@ -1040,7 +1040,7 @@ function todayPlanView(t) {
 }
 
 // ── contacts ──────────────────────────────────────────────────────────────────
-const FILTERS =['Active', 'New', 'Trying', 'Talked', 'Leak Check', 'Client', 'Closed', 'All'];
+const FILTERS =['Active', 'New', 'Trying', 'Talked', 'Meeting', 'Client', 'Closed', 'All'];
 function inFilter(c, f) {
   if (f === 'All') return true;
   if (f === 'Active') return !DEAD.includes(c.stage);
@@ -1178,7 +1178,7 @@ function statsView() {
     ${tile(s.today.dials, 'Calls')}
     ${tile(s.today.pickups, 'Picked up')}
     ${tile(s.today.owner, 'Owner talks')}
-    ${tile(s.today.leak, 'Leak Checks')}
+    ${tile(s.today.leak, 'Meetings')}
   </div></div>
   <div class="sec" style="margin-top:16px"><details class="card more" ${S.moreStats ? 'open' : ''} data-a-toggle="moreStats">
     <summary>More stats</summary>
@@ -1186,12 +1186,12 @@ function statsView() {
     <div class="kv"><div class="v">Calls</div><b>${s.week.dials}</b></div>
     <div class="kv"><div class="v">Picked up</div><b>${s.week.pickups} <span class="small muted">${rate(s.week.pickups, s.week.dials)}</span></b></div>
     <div class="kv"><div class="v">Owner talks</div><b>${s.week.owner}</b></div>
-    <div class="kv"><div class="v">Leak Checks booked</div><b>${s.week.leak}</b></div>
+    <div class="kv"><div class="v">Meetings booked</div><b>${s.week.leak}</b></div>
     <div class="lbl" style="margin:18px 16px 0">Calls per day</div>
     <div class="chart">${s.days.map((d) => `<div class="c" title="${d.day}: ${d.dials} calls, ${d.owner} owner talks"><i style="height:${(d.dials / max) * 100}%"><b style="height:${d.dials ? (d.owner / d.dials) * 100 : 0}%"></b></i></div>`).join('')}</div>
     <div class="legend" style="padding-top:8px"><span><i style="background:var(--accent-wash)"></i>Calls</span><span><i style="background:var(--green)"></i>Owner talks</span></div>
     <div class="lbl" style="margin:14px 16px 8px">Pipeline</div>
-    ${['New', 'Trying', 'Talked', 'Leak Check', 'Client', 'Not interested', 'No response', 'Do not call'].map((k) => `<div class="kv" data-a="pipeline" data-v="${k}" role="button"><div class="v">${k}</div><b>${st[k] || 0}</b></div>`).join('')}
+    ${['New', 'Trying', 'Talked', 'Meeting', 'Client', 'Not interested', 'No response', 'Do not call'].map((k) => `<div class="kv" data-a="pipeline" data-v="${k}" role="button"><div class="v">${k}</div><b>${st[k] || 0}</b></div>`).join('')}
     <div class="lbl" style="margin:14px 16px 8px">Your numbers · picked up</div>
     ${s.numbers.length ? s.numbers.map((n) => `<div class="kv"><div class="v">${esc(fmtPhone(n.number))} <span class="small muted">${n.calls} calls</span></div><b>${n.answerRate}%</b></div>`).join('') : '<div class="kv muted">No calls yet</div>'}
   </details></div>`;
@@ -1215,7 +1215,7 @@ function detailView() {
         <div class="small muted">${tz && (c.next_kind === 'callback' || c.next_kind === 'leak') ? `${esc(fmt(new Date(c.next_at), { weekday: 'short', hour: 'numeric', minute: '2-digit' }, tz))} their time` : (c.next_kind === 'retry' ? 'any time that day' : '')}${c.next_note ? ` · ${esc(c.next_note)}` : ''}</div></div>
         <button class="btn sm" data-a="setNext">Change</button><button class="iconbtn" style="color:var(--ink3)" data-a="clearNext" aria-label="Clear follow-up">${I.x}</button></div>`
     : `<div class="nexts"><div style="flex:1" class="muted">${isDead ? 'Closed — nothing planned' : 'Nothing planned yet'}</div><button class="btn sm primary" data-a="setNext">Set follow-up</button></div>`;
-  const leak = c.leak_at || c.stage === 'Leak Check' || c.stage === 'Client';
+  const leak = c.leak_at || c.stage === 'Meeting' || c.stage === 'Client';
   return `<div class="detail">
     <div class="top" style="background:var(--bg)"><button class="iconbtn back" data-a="closeDetail" aria-label="Back">${I.back}</button><span style="flex:1"></span>
       <button class="btn ghost sm" data-a="edit">Edit</button></div>
@@ -1239,7 +1239,7 @@ function detailView() {
     <div class="sec"><div class="lbl" style="margin-top:14px">Next step</div><div class="card">
       <div class="pad">${nextLine}</div>
       ${leak ? `
-      <div class="kv"><div class="k">Leak Check</div><div class="v">${c.leak_at ? esc(whenLabel(c.leak_at)) + (tz ? ` <span class="small muted">(${esc(fmt(new Date(c.leak_at), { weekday: 'short', hour: 'numeric', minute: '2-digit' }, tz))} theirs)</span>` : '') : '<span class="muted">not set</span>'}</div>
+      <div class="kv"><div class="k">Meeting</div><div class="v">${c.leak_at ? esc(whenLabel(c.leak_at)) + (tz ? ` <span class="small muted">(${esc(fmt(new Date(c.leak_at), { weekday: 'short', hour: 'numeric', minute: '2-digit' }, tz))} theirs)</span>` : '') : '<span class="muted">not set</span>'}</div>
         <button class="chip sm ${c.leak_done ? 'on' : ''}" data-a="toggle" data-f="leak_done">${c.leak_done ? '✓ Done' : 'Done?'}</button><button class="btn sm ghost" data-a="setLeak">Edit</button></div>
       <div class="kv"><div class="k">15-min call</div><div class="v">${c.review_at ? esc(whenLabel(c.review_at)) : '<span class="muted">not set</span>'}</div>
         <button class="chip sm ${c.review_held ? 'on' : ''}" data-a="toggle" data-f="review_held">${c.review_held ? '✓ Held' : 'Held?'}</button><button class="btn sm ghost" data-a="setReview">${c.review_at ? 'Edit' : 'Set'}</button></div>` : ''}
@@ -1527,7 +1527,7 @@ function sheetView() {
 }
 
 // "How did it go?" — answers that need nothing else save on the first tap (marked ⚡ in the
-// code below as `instant`). Only a call-back or a Leak Check asks one more thing: when.
+// code below as `instant`). Only a call-back or a Meeting asks one more thing: when.
 function afterSheet(sh) {
   const c = sh.contact || { phone: sh.phone };
   const needWhen = sh.result === 'callback' || sh.result === 'leak';
@@ -1560,21 +1560,21 @@ function afterSheet(sh) {
       ${opt('reached', 'disconnected', 'Number disconnected', 'bad', true)}
     </div>
     ${talked ? `<div class="lbl">What happened?</div><div class="opts">
-      ${sh.reached === 'owner' ? opt('result', 'leak', 'Leak Check booked', 'good') : ''}
+      ${sh.reached === 'owner' ? opt('result', 'leak', 'Meeting booked', 'good') : ''}
       ${opt('result', 'callback', 'Call back…')}
       ${opt('result', 'none', 'Nothing yet', '', true)}
       ${opt('result', 'not_interested', 'Not interested', 'bad', true)}
       ${opt('result', 'nofit', 'No fit / never call', 'bad', true)}
       ${sh.reached === 'owner' ? opt('result', 'client', 'Client!', 'good', true) : ''}
     </div>` : ''}
-    ${needWhen ? `${whenPicker(sh, c, sh.result === 'leak' ? 'Leak Check time' : 'Call back when?')}
+    ${needWhen ? `${whenPicker(sh, c, sh.result === 'leak' ? 'Meeting time' : 'Call back when?')}
       <div class="sheet-actions"><button class="btn ${inSession ? 'go' : 'primary'}" data-a="saveAfter" ${sh.when ? '' : 'disabled'}>${inSession && !sh.pauseAfter ? 'Save & next' : 'Save'}</button></div>` : ''}
     ${pause}`;
 }
 
 const STAGE_HELP = {
   New: 'Not called yet', Trying: 'Called, no owner conversation yet', Talked: 'Spoke with the owner',
-  'Leak Check': 'Leak Check booked', Client: 'Signed up', 'Not interested': 'Said no — closed',
+  'Meeting': 'Meeting booked', Client: 'Signed up', 'Not interested': 'Said no — closed',
   'No response': 'Never picked up after 4 tries — closed', 'Do not call': 'No fit, wrong number or asked not to be called',
 };
 function stageSheet(sh) {
@@ -1583,7 +1583,7 @@ function stageSheet(sh) {
     <span class="stagepill st-${STAGE_TAG[s] || 'grey'}" style="margin:0">${s}</span>
     <span class="grow small muted">${STAGE_HELP[s]}</span>${c.stage === s ? '<b style="color:var(--accent)">✓</b>' : ''}</button>`;
   return `<h3>Stage</h3><p class="lead">${esc(title(c))}</p>
-    <div class="card">${['New', 'Trying', 'Talked', 'Leak Check', 'Client'].map(row).join('')}</div>
+    <div class="card">${['New', 'Trying', 'Talked', 'Meeting', 'Client'].map(row).join('')}</div>
     <div class="lbl" style="margin-top:14px">Closed</div>
     <div class="card">${DEAD.map(row).join('')}</div>`;
 }
@@ -1664,7 +1664,7 @@ function settingsSheet(sh) {
     </select></label>
     <div class="lbl" style="margin-top:6px">Notifications</div>
     <div class="card pad" style="margin-bottom:14px">
-      <div class="small muted" style="margin-bottom:10px">Call-back times, Leak Checks (15 min before), missed calls, voicemails and new leads added by your scripts. ${/iPhone|iPad/.test(navigator.userAgent) ? 'On iPhone, add the app to your Home Screen first.' : ''}</div>
+      <div class="small muted" style="margin-bottom:10px">Call-back times, Meetings (15 min before), missed calls, voicemails and new leads added by your scripts. ${/iPhone|iPad/.test(navigator.userAgent) ? 'On iPhone, add the app to your Home Screen first.' : ''}</div>
       ${S.pushOn
         ? '<div class="nexts"><span style="flex:1;font-weight:600;color:var(--green)">✓ On for this device</span><button class="btn sm" data-a="testPush">Send a test</button></div>'
         : '<button class="btn primary block" data-a="enablePush">Turn on notifications</button>'}
@@ -1892,7 +1892,7 @@ const A = {
       : sh.reached === 'ai' ? 'AI receptionist — next try set'
       : sh.reached === 'disconnected' ? 'Number disconnected — closed. Look for another number'
       : ['noanswer', 'menu', 'badline', 'hungup'].includes(sh.reached) ? `${REACHED_TXT[sh.reached]} — next try set`
-      : ({ leak: 'Leak Check booked 🎉', client: 'New client 🎉', callback: `Call back ${whenLabel(sh.when)}`, not_interested: 'Not interested — closed', nofit: 'No fit — closed' }[sh.result]
+      : ({ leak: 'Meeting booked 🎉', client: 'New client 🎉', callback: `Call back ${whenLabel(sh.when)}`, not_interested: 'Not interested — closed', nofit: 'No fit — closed' }[sh.result]
         || (sh.reached === 'owner' ? 'Owner — follow up in 2 days' : 'Gatekeeper — next try set'))
         .replace(/^/, who && ['leak', 'callback', 'not_interested', 'nofit'].includes(sh.result) ? `${who}: ` : '');
     if (S.session && sh.fromRun) {
@@ -1930,11 +1930,11 @@ const A = {
   async saveNext() {
     const sh = S.sheet;
     const fields = { next_at: sh.when, next_kind: sh.next_kind, next_note: sh.next_note || '' };
-    if (sh.next_kind === 'leak') { fields.leak_at = sh.when; fields.stage = 'Leak Check'; }
+    if (sh.next_kind === 'leak') { fields.leak_at = sh.when; fields.stage = 'Meeting'; }
     closeSheet(true);
     await saveContact(sh.contactId, fields, 'Follow-up saved');
   },
-  setLeak() { const c = contactById(S.openId); openSheet({ kind: 'date', field: 'leak_at', label: 'Leak Check time', contactId: c.id, when: c.leak_at || '', whenTz: 'their' }); },
+  setLeak() { const c = contactById(S.openId); openSheet({ kind: 'date', field: 'leak_at', label: 'Meeting time', contactId: c.id, when: c.leak_at || '', whenTz: 'their' }); },
   setReview() { const c = contactById(S.openId); openSheet({ kind: 'date', field: 'review_at', label: '15-minute call', contactId: c.id, when: c.review_at || '', whenTz: 'their' }); },
   async saveDate() { const sh = S.sheet; closeSheet(true); await saveContact(sh.contactId, { [sh.field]: sh.when }, 'Saved'); },
   async clearDate() { const sh = S.sheet; closeSheet(true); await saveContact(sh.contactId, { [sh.field]: null }, 'Cleared'); },

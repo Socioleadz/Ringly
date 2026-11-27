@@ -66,12 +66,11 @@ next step for you:
 | No answer / voicemail / gatekeeper | Try again in 2 days, then 3 days, then 30 days, then "No response" |
 | Talked to the owner, nothing booked | Follow up in 2 days, stage → Talked |
 | Call back on… | That date/time (picked in **their** time zone, shown in yours too) |
-| Meeting booked ("Leak Check") | Stage → Leak Check, reminder at that time |
+| Meeting booked | Stage → Meeting, reminder at that time |
 | Not interested / No fit / Wrong number | Closed, never on the list again |
 
-The rules live in `src/logic.js` — change them to fit how you sell. "Leak Check" is just the name of
-the booked meeting; rename it in `public/app.js` if you like. The **Roofing / Solar / Coaches** switch
-keeps separate lists apart.
+The rules live in `src/logic.js` — change them to fit how you sell. The **Roofing / Solar / Coaches**
+switch keeps separate lists apart (rename them in `public/app.js` to match your niches).
 
 Also included: call recording, a call script ("cheat sheet") you can open during a call
 (`public/cheat/*.html` — examples, put your own lines in), incoming calls + voicemail, push

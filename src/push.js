@@ -7,7 +7,7 @@
  *   publicKey()                     the key the browser needs to subscribe
  *   subscribe(sub) / unsubscribe()  remember / forget a device
  *   send({ title, body, url, tag }) to every device; dead subscriptions are dropped
- *   tick()                          sends due reminders (call-backs, Leak Checks); run every minute
+ *   tick()                          sends due reminders (call-backs, Meetings); run every minute
  *
  * The signing keys (VAPID) are made on first use and kept in the settings table, so nothing has
  * to be configured on the host.
@@ -82,7 +82,7 @@ async function sendOnce(key, msg) {
 
 const who = (c) => c.name || c.company || c.phone;
 
-/** due reminders: call-backs at their time, Leak Checks 15 minutes ahead */
+/** due reminders: call-backs at their time, Meetings 15 minutes ahead */
 async function tick(now = new Date()) {
   if (!(await count())) return 0;
   const soon = new Date(now.getTime() + 60 * 1000).toISOString();
@@ -103,7 +103,7 @@ async function tick(now = new Date()) {
       WHERE leak_at IS NOT NULL AND leak_done = FALSE AND leak_at <= $1 AND leak_at >= $2`, [leakSoon, late]);
   for (const c of leaks) {
     if (await sendOnce(`leak:${c.id}:${new Date(c.leak_at).toISOString()}`, {
-      title: `Leak Check soon: ${who(c)}`,
+      title: `Meeting soon: ${who(c)}`,
       body: `Starts at ${new Intl.DateTimeFormat('en-US', { timeZone: USER_TZ, hour: 'numeric', minute: '2-digit' }).format(new Date(c.leak_at))} your time — open for details`,
       url: `/#contact=${c.id}`, tag: `leak-${c.id}`,
     })) sent++;

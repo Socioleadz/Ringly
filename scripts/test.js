@@ -79,14 +79,14 @@ const CSV = `delivered,company,owner_name,owner_title,phone,mobile,city,state,ti
   assert.ok(!asks.some((a) => a.contact_id === derek.id)); ok('answered once Claude Notes is written');
   await call('PUT', `/api/contacts/${derek.id}`, { tags: '', brief: '', claude_notes: '', claude_notes_at: null });
 
-  // picked up: waits for "what happened", then owner + leak check
+  // picked up: waits for "what happened", then owner + meeting
   const beta = list.find((c) => c.name === 'Sam Beta');
   r = await call('POST', '/api/calls', { contact_id: beta.id, phone: beta.phone, outcome: 'Connected', duration: 95 });
   assert.strictEqual(r.json.contact.stage, 'New'); ok('picked-up call waits for the outcome');
   const when = new Date(Date.now() + 3 * 86400000).toISOString();
   let p = await call('PATCH', `/api/calls/${r.json.call.id}`, { reached: 'owner', result: 'leak', when, notes: 'Booked Thu', addToNotes: true });
-  assert.strictEqual(p.json.contact.stage, 'Leak Check'); assert.strictEqual(new Date(p.json.contact.leak_at).toISOString(), when);
-  assert.ok(p.json.contact.notes.includes('Booked Thu')); ok('owner + Leak Check booked');
+  assert.strictEqual(p.json.contact.stage, 'Meeting'); assert.strictEqual(new Date(p.json.contact.leak_at).toISOString(), when);
+  assert.ok(p.json.contact.notes.includes('Booked Thu')); ok('owner + Meeting booked');
   // edit the same call again → not interested (rules re-run from before the call)
   p = await call('PATCH', `/api/calls/${r.json.call.id}`, { reached: 'owner', result: 'not_interested' });
   assert.strictEqual(p.json.contact.stage, 'Not interested'); assert.strictEqual(p.json.contact.next_at, null); ok('editing an outcome re-applies cleanly');
@@ -94,7 +94,7 @@ const CSV = `delivered,company,owner_name,owner_title,phone,mobile,city,state,ti
   // retries run out
   let c = { stage: 'Trying', tries: 3 };
   assert.strictEqual(L.afterCall(c, { outcome: 'No Answer', reached: 'none', result: 'none' }).stage, 'No response'); ok('4th no-answer → No response');
-  assert.strictEqual(L.afterCall({ stage: 'Leak Check' }, { outcome: 'Connected', reached: 'owner', result: 'none' }).stage, 'Leak Check'); ok('never downgrades a booked contact');
+  assert.strictEqual(L.afterCall({ stage: 'Meeting' }, { outcome: 'Connected', reached: 'owner', result: 'none' }).stage, 'Meeting'); ok('never downgrades a booked contact');
   const ai = L.afterCall({ stage: 'New', tries: 0 }, { outcome: 'Connected', reached: 'ai', result: 'none' });
   assert.strictEqual(ai.stage, 'Trying'); assert.strictEqual(ai.tries, 1); assert.strictEqual(ai.next_kind, 'retry'); ok('AI receptionist → next try, like voicemail');
 

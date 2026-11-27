@@ -476,7 +476,7 @@ app.put('/api/settings', wrap(async (req, res) => {
 app.get('/api/push/key', wrap(async (_req, res) => res.json({ key: await push.publicKey(), devices: await push.count() })));
 app.post('/api/push/subscribe', wrap(async (req, res) => { await push.subscribe(req.body); res.json({ ok: true, devices: await push.count() }); }));
 app.post('/api/push/unsubscribe', wrap(async (req, res) => { await push.unsubscribe(String((req.body || {}).endpoint || '')); res.json({ ok: true }); }));
-app.post('/api/push/test', wrap(async (_req, res) => res.json({ sent: await push.send({ title: 'Notifications are on', body: 'You\'ll hear about call-backs, Leak Checks, missed calls and voicemails.', url: '/', tag: 'test' }) })));
+app.post('/api/push/test', wrap(async (_req, res) => res.json({ sent: await push.send({ title: 'Notifications are on', body: 'You\'ll hear about call-backs, Meetings, missed calls and voicemails.', url: '/', tag: 'test' }) })));
 
 // ── incoming calls: point the SignalWire numbers at this app ─────────────────
 app.post('/api/phone/inbound-setup', wrap(async (req, res) => {
