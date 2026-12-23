@@ -1,0 +1,570 @@
+import crypto from 'crypto';
+import { describe, expect, it } from 'vitest';
+import { sanitizeCsvCell, signJwt } from '../server/utils/crypto.ts';
+import { normalizePhoneE164 } from '../server/utils/phone.ts';
+import { synthesizeCallRecordingWav } from '../server/utils/audio.ts';
+import { getProviderAdapter } from '../server/providers/adapters.ts';
+import type { RinglyStore } from '../server/database/index.ts';
+import { createTestWorkspace } from './helpers.ts';
+import { TestInMemoryStore } from './inMemoryStore.ts';
+import {
+  authorizeAndReserveCall,
+  initiateCallFromReservation,
+  routeIncomingCall,
+  runReservationExpiryJob,
+} from '../server/modules/call/call.service.ts';
+import { deactivateAndOffboardUser } from '../server/modules/user/user.service.ts';
+import { importContactsRows } from '../server/modules/contact/contact.service.ts';
+import { processProviderWebhook } from '../server/modules/webhook/webhook.service.ts';
+
+async function setupSandbox() {
+  const rawStore = new TestInMemoryStore();
+  const store = rawStore as unknown as RinglyStore & { snapshot: TestInMemoryStore['snapshot'] };
+  const { workspace, admin, users } = await createTestWorkspace(rawStore, 'Test Sales Org');
+  const rep1 = users[1];
+  const rep2 = users[2];
+  const callerIds = rawStore.snapshot.callerIds.filter((c) => c.workspaceId === workspace.id);
+  const contacts = rawStore.snapshot.contacts.filter((c) => c.workspaceId === workspace.id);
+  return { store, workspace, admin, rep1, rep2, callerIds, contacts };
+}
+
+describe('Ringly P0 & P1 Acceptance Suite', () => {
+  it('P0 #1: rejects tampered destination or callerId after authorization', async () => {
+    const { store, workspace, rep1, callerIds } = await setupSandbox();
+    const auth = await authorizeAndReserveCall(store, {
+      workspaceId: workspace.id,
+      userId: rep1.id,
+      callerIdId: callerIds[0].id,
+      destinationRaw: '+15125550114',
+    });
+
+    await expect(
+      initiateCallFromReservation(store, {
+        workspaceId: workspace.id,
+        userId: rep1.id,
+        reservationId: auth.reservation.id,
+        tamperedDestinationE164: '+14155559999',
+        webhookBaseUrl: 'https://test.ringly.local',
+      })
+    ).rejects.toThrow(/cannot be changed/i);
+
+    await expect(
+      initiateCallFromReservation(store, {
+        workspaceId: workspace.id,
+        userId: rep1.id,
+        reservationId: auth.reservation.id,
+        tamperedCallerIdId: callerIds[1].id,
+        webhookBaseUrl: 'https://test.ringly.local',
+      })
+    ).rejects.toThrow(/Caller ID cannot be changed/i);
+  });
+
+  it('P0 #2: browser calling tokens strictly disallow direct PSTN dialing', () => {
+    for (const pid of ['signalwire', 'twilio', 'telnyx', 'plivo', 'vonage'] as const) {
+      const token = getProviderAdapter(pid).createBrowserToken('usr_1', 'ws_1', 'sandbox');
+      expect(token.pstnDirectDialAllowed).toBe(false);
+    }
+  });
+
+  it('P0 #3: suppressed number is blocked before provider call', async () => {
+    const { store, workspace, rep1, callerIds } = await setupSandbox();
+    // +18005550199 is seeded as suppressed
+    await expect(
+      authorizeAndReserveCall(store, {
+        workspaceId: workspace.id,
+        userId: rep1.id,
+        callerIdId: callerIds[0].id,
+        destinationRaw: '+18005550199',
+      })
+    ).rejects.toThrow(/suppression list/i);
+  });
+
+  it('P0 #4: two users concurrently calling the same destination — exactly one succeeds', async () => {
+    const { store, workspace, rep1, rep2, callerIds } = await setupSandbox();
+    const results = await Promise.allSettled([
+      authorizeAndReserveCall(store, {
+        workspaceId: workspace.id,
+        userId: rep1.id,
+        callerIdId: callerIds[0].id,
+        destinationRaw: '+13035550129',
+      }),
+      authorizeAndReserveCall(store, {
+        workspaceId: workspace.id,
+        userId: rep2.id,
+        callerIdId: callerIds[1].id,
+        destinationRaw: '+13035550129',
+      }),
+    ]);
+    const ok = results.filter((r) => r.status === 'fulfilled');
+    const fail = results.filter((r) => r.status === 'rejected');
+    expect(ok).toHaveLength(1);
+    expect(fail).toHaveLength(1);
+  });
+
+  it('P0 #5: two users concurrently requesting the same caller ID — exactly one succeeds', async () => {
+    const { store, workspace, rep1, rep2, callerIds } = await setupSandbox();
+    const results = await Promise.allSettled([
+      authorizeAndReserveCall(store, {
+        workspaceId: workspace.id,
+        userId: rep1.id,
+        callerIdId: callerIds[0].id,
+        destinationRaw: '+13035550129',
+      }),
+      authorizeAndReserveCall(store, {
+        workspaceId: workspace.id,
+        userId: rep2.id,
+        callerIdId: callerIds[0].id,
+        destinationRaw: '+15125550114',
+      }),
+    ]);
+    expect(results.filter((r) => r.status === 'fulfilled')).toHaveLength(1);
+    expect(results.filter((r) => r.status === 'rejected')).toHaveLength(1);
+  });
+
+  it('P0 #6: verifies webhook signatures for all 5 providers & deduplicates repeats', async () => {
+    const { store, workspace, rep1, callerIds } = await setupSandbox();
+    const auth = await authorizeAndReserveCall(store, {
+      workspaceId: workspace.id,
+      userId: rep1.id,
+      callerIdId: callerIds[0].id,
+      destinationRaw: '+15125550114',
+    });
+    const init = await initiateCallFromReservation(store, {
+      workspaceId: workspace.id,
+      userId: rep1.id,
+      reservationId: auth.reservation.id,
+      webhookBaseUrl: 'https://test.ringly.local',
+    });
+
+    const swSecret = 'test_sw_secret';
+    const url = 'https://test.ringly.local/api/webhooks/signalwire';
+    const payload = {
+      event_id: 'evt_dup_1',
+      event_type: 'call.completed',
+      reservationId: auth.reservation.id,
+      call_id: init.call.providerCallId,
+      duration: 60,
+      costUsd: 0.015,
+    };
+    const rawBody = JSON.stringify(payload);
+    const sig = crypto.createHmac('sha256', swSecret).update(url + rawBody).digest('hex');
+
+    const first = await processProviderWebhook(store, {
+      providerId: 'signalwire',
+      url,
+      rawBody,
+      headers: { 'x-signalwire-sha256-signature': sig },
+      payload,
+      signingSecret: swSecret,
+    });
+    expect(first.accepted).toBe(true);
+    expect(first.deduplicated).toBe(false);
+    expect(first.applied).toBe(true);
+
+    const dup = await processProviderWebhook(store, {
+      providerId: 'signalwire',
+      url,
+      rawBody,
+      headers: { 'x-signalwire-sha256-signature': sig },
+      payload,
+      signingSecret: swSecret,
+    });
+    expect(dup.deduplicated).toBe(true);
+    expect(dup.applied).toBe(false);
+
+    // Verify Twilio HMAC-SHA1
+    const twSig = crypto.createHmac('sha1', 'tw_sec').update(url + rawBody).digest('base64');
+    expect(getProviderAdapter('twilio').verifyWebhookSignature({ url, rawBody, headers: { 'x-twilio-signature': twSig }, signingSecret: 'tw_sec' })).toBe(true);
+
+    // Verify Telnyx Ed25519
+    const { publicKey, privateKey } = crypto.generateKeyPairSync('ed25519');
+    const spki = publicKey.export({ format: 'der', type: 'spki' }) as Buffer;
+    const rawPubB64 = spki.subarray(spki.length - 32).toString('base64');
+    const ts = String(Math.floor(Date.now() / 1000));
+    const edSig = crypto.sign(null, Buffer.from(`${ts}|${rawBody}`), privateKey).toString('base64');
+    expect(
+      getProviderAdapter('telnyx').verifyWebhookSignature({
+        url,
+        rawBody,
+        headers: { 'telnyx-signature-ed25519': edSig, 'telnyx-timestamp': ts },
+        signingSecret: '',
+        publicKeyBase64: rawPubB64,
+      })
+    ).toBe(true);
+
+    // Verify Plivo V3 Nonce HMAC-SHA256
+    const nonce = 'nonce123';
+    const plSig = crypto.createHmac('sha256', 'pl_sec').update(`${url}.${nonce}.${rawBody}`).digest('base64');
+    expect(
+      getProviderAdapter('plivo').verifyWebhookSignature({
+        url,
+        rawBody,
+        headers: { 'x-plivo-signature-v3': plSig, 'x-plivo-signature-v3-nonce': nonce },
+        signingSecret: 'pl_sec',
+      })
+    ).toBe(true);
+
+    // Verify Vonage JWT Bearer
+    const vJwt = signJwt({ iss: 'vonage' }, 'vonage_secret', 120);
+    expect(
+      getProviderAdapter('vonage').verifyWebhookSignature({
+        url,
+        rawBody,
+        headers: { authorization: `Bearer ${vJwt}` },
+        signingSecret: 'vonage_secret',
+      })
+    ).toBe(true);
+  });
+
+  it('P0 #7: expired reservation is rejected with no provider call', async () => {
+    const { store, workspace, rep1, callerIds } = await setupSandbox();
+    const auth = await authorizeAndReserveCall(store, {
+      workspaceId: workspace.id,
+      userId: rep1.id,
+      callerIdId: callerIds[0].id,
+      destinationRaw: '+15125550114',
+    });
+    await store.withTransaction((db) => {
+      const r = db.reservations.find((x) => x.id === auth.reservation.id)!;
+      r.expiresAt = new Date(Date.now() - 5000).toISOString();
+    });
+    await expect(
+      initiateCallFromReservation(store, {
+        workspaceId: workspace.id,
+        userId: rep1.id,
+        reservationId: auth.reservation.id,
+        webhookBaseUrl: 'https://test.ringly.local',
+      })
+    ).rejects.toThrow(/expired/i);
+  });
+
+  it('P0 #8: lost provider response keeps reservation uncertain and expiry job refuses to release it', async () => {
+    const { store, workspace, rep1, callerIds } = await setupSandbox();
+    const auth = await authorizeAndReserveCall(store, {
+      workspaceId: workspace.id,
+      userId: rep1.id,
+      callerIdId: callerIds[0].id,
+      destinationRaw: '+15125550114',
+    });
+    const init = await initiateCallFromReservation(store, {
+      workspaceId: workspace.id,
+      userId: rep1.id,
+      reservationId: auth.reservation.id,
+      simulateLostProviderResponse: true,
+      webhookBaseUrl: 'https://test.ringly.local',
+    });
+    expect(init.reservation.state).toBe('uncertain');
+    await store.withTransaction((db) => {
+      const r = db.reservations.find((x) => x.id === auth.reservation.id)!;
+      r.expiresAt = new Date(Date.now() - 60_000).toISOString();
+    });
+    await runReservationExpiryJob(store);
+    const after = store.snapshot.reservations.find((x) => x.id === auth.reservation.id)!;
+    expect(after.state).toBe('uncertain');
+  });
+
+  it('P0 #9: concurrent calls cannot overshoot workspace daily spending cap', async () => {
+    const { store, workspace, rep1, rep2, callerIds } = await setupSandbox();
+    await store.withTransaction((db) => {
+      db.calls = db.calls.filter((c) => c.workspaceId !== workspace.id);
+      const ws = db.workspaces.find((w) => w.id === workspace.id)!;
+      ws.settings.maxCallDurationSeconds = 900; // 15m * $0.015 = $0.225 hold per US call
+      ws.settings.workspaceDailySpendCapUsd = 0.3; // fits at most 1 hold ($0.225)
+    });
+    const results = await Promise.allSettled([
+      authorizeAndReserveCall(store, { workspaceId: workspace.id, userId: rep1.id, callerIdId: callerIds[0].id, destinationRaw: '+15125550114' }),
+      authorizeAndReserveCall(store, { workspaceId: workspace.id, userId: rep2.id, callerIdId: callerIds[1].id, destinationRaw: '+13035550129' }),
+    ]);
+    const fulfilled = results.filter((r) => r.status === 'fulfilled');
+    const rejected = results.filter((r): r is PromiseRejectedResult => r.status === 'rejected');
+    expect(fulfilled).toHaveLength(1);
+    expect(rejected).toHaveLength(1);
+    expect(String(rejected[0].reason?.message || rejected[0].reason)).toMatch(/spending cap/i);
+  });
+
+  it('P0 #10: blocks destination restricted by country policy or provider geo permissions', async () => {
+    const { store, workspace, rep1, callerIds } = await setupSandbox();
+    await expect(
+      authorizeAndReserveCall(store, {
+        workspaceId: workspace.id,
+        userId: rep1.id,
+        callerIdId: callerIds[0].id,
+        destinationRaw: '+971501234567', // UAE not permitted
+      })
+    ).rejects.toThrow(/not permitted/i);
+  });
+
+  it('P0 #11: recording consent refusal prevents recording from starting', async () => {
+    const { store, workspace, rep1, callerIds } = await setupSandbox();
+    const auth = await authorizeAndReserveCall(store, {
+      workspaceId: workspace.id,
+      userId: rep1.id,
+      callerIdId: callerIds[0].id,
+      destinationRaw: '+14155550188', // CA two-party consent
+    });
+    const init = await initiateCallFromReservation(store, {
+      workspaceId: workspace.id,
+      userId: rep1.id,
+      reservationId: auth.reservation.id,
+      recordingRequested: true,
+      consentDecision: 'refused',
+      webhookBaseUrl: 'https://test.ringly.local',
+    });
+    expect(init.call.consent?.consentStatus).toBe('refused');
+    expect(init.call.recording?.status).toBe('disabled');
+  });
+
+  it('P0 #12: CSV import never removes or overrides active suppression entries', async () => {
+    const { store, workspace, admin } = await setupSandbox();
+    const report = await importContactsRows(store, workspace.id, admin, [
+      { name: 'Still Blocked', phone: '+18005550199', country: 'US' },
+    ]);
+    expect(report.suppressedFlagged).toBe(1);
+    const active = store.snapshot.suppressionEntries.some(
+      (s) => s.workspaceId === workspace.id && s.phoneE164 === '+18005550199' && s.active
+    );
+    expect(active).toBe(true);
+  });
+
+  it('P1: incoming callback routes to most recent outbound rep without blocking outbound reservation', async () => {
+    const { store, workspace, rep1, callerIds } = await setupSandbox();
+    // Place active outbound reservation on callerId[0]
+    await authorizeAndReserveCall(store, {
+      workspaceId: workspace.id,
+      userId: rep1.id,
+      callerIdId: callerIds[0].id,
+      destinationRaw: '+13035550129',
+    });
+    const route = await routeIncomingCall(store, {
+      workspaceId: workspace.id,
+      fromRaw: '+15125550114',
+      toCallerIdE164: callerIds[0].phoneE164,
+      providerId: 'signalwire',
+    });
+    expect(route.didNotBlockOutboundReservation).toBe(true);
+    expect(route.routedUserName).toBeTruthy();
+  });
+
+  it('P1: deactivation during active call holds reservation until verified & bumps sessionVersion', async () => {
+    const { store, workspace, admin, rep1, callerIds } = await setupSandbox();
+    const prevSv = rep1.sessionVersion;
+    const auth = await authorizeAndReserveCall(store, {
+      workspaceId: workspace.id,
+      userId: rep1.id,
+      callerIdId: callerIds[0].id,
+      destinationRaw: '+15125550114',
+    });
+    await initiateCallFromReservation(store, {
+      workspaceId: workspace.id,
+      userId: rep1.id,
+      reservationId: auth.reservation.id,
+      webhookBaseUrl: 'https://test.ringly.local',
+    });
+    const res = await deactivateAndOffboardUser(store, workspace.id, admin, rep1.id, null);
+    expect(res.keptReservationsUntilVerified).toBe(1);
+    expect(res.user.status).toBe('DEACTIVATED');
+    expect(res.user.sessionVersion).toBe(prevSv + 1);
+  });
+
+  it('Security: blocks emergency/premium-rate numbers and neutralizes CSV formulas', () => {
+    expect(normalizePhoneE164('911').valid).toBe(false);
+    expect(normalizePhoneE164('112').valid).toBe(false);
+    expect(normalizePhoneE164('+19005550100').valid).toBe(false);
+    expect(sanitizeCsvCell('=CMD|"/C calc"!A0')).toBe('"\'=CMD|""/C calc""!A0"');
+    expect(sanitizeCsvCell('   +SUM(A1:A2)')).toBe('"\'   +SUM(A1:A2)"');
+    expect(sanitizeCsvCell('@HYPERLINK("http://evil")')).toBe('"\'@HYPERLINK(""http://evil"")"');
+  });
+
+  it('Recordings: synthesizes valid 16-bit mono PCM WAV audio streams', () => {
+    const wav = synthesizeCallRecordingWav('call_test_abc', 10);
+    expect(wav.subarray(0, 4).toString('ascii')).toBe('RIFF');
+    expect(wav.subarray(8, 12).toString('ascii')).toBe('WAVE');
+    expect(wav.subarray(12, 16).toString('ascii')).toBe('fmt ');
+    expect(wav.readUInt16LE(20)).toBe(1); // PCM
+    expect(wav.readUInt16LE(22)).toBe(1); // mono
+    expect(wav.readUInt32LE(24)).toBe(8000); // 8kHz
+    expect(wav.subarray(36, 40).toString('ascii')).toBe('data');
+    expect(wav.length).toBeGreaterThan(44 + 8000 * 6 * 2);
+  });
+
+  it('Scripts: assigns independent private scripts per user with no forced sync', async () => {
+    const { store, workspace, admin, rep1, rep2 } = await setupSandbox();
+    const adminScripts = store.snapshot.scripts.filter((s) => s.workspaceId === workspace.id && s.ownerUserId === admin.id);
+    const rep1Scripts = store.snapshot.scripts.filter((s) => s.workspaceId === workspace.id && s.ownerUserId === rep1.id);
+    const rep2Scripts = store.snapshot.scripts.filter((s) => s.workspaceId === workspace.id && s.ownerUserId === rep2.id);
+
+    expect(adminScripts.length).toBeGreaterThan(0);
+    expect(rep1Scripts.length).toBeGreaterThan(0);
+    expect(rep2Scripts.length).toBeGreaterThan(0);
+    expect(adminScripts[0].id).not.toBe(rep1Scripts[0].id);
+
+    const originalRepOpening = rep1Scripts[0].opening;
+    await store.withTransaction((db) => {
+      const adm = db.scripts.find((s) => s.id === adminScripts[0].id)!;
+      adm.opening = 'Custom Admin-only opening text';
+    });
+
+    const rep1After = store.snapshot.scripts.find((s) => s.id === rep1Scripts[0].id)!;
+    expect(rep1After.opening).toBe(originalRepOpening);
+  });
+
+  it('Snapshots: renaming or archiving a category preserves historical call & contact snapshots', async () => {
+    const { store, workspace, rep1, callerIds } = await setupSandbox();
+    const cat = store.snapshot.categories.find((c) => c.workspaceId === workspace.id)!;
+    const originalCatName = cat.name;
+
+    const contact = store.snapshot.contacts.find((c) => c.workspaceId === workspace.id)!;
+    await store.withTransaction((db) => {
+      const c = db.contacts.find((x) => x.id === contact.id)!;
+      c.categoryId = cat.id;
+      c.categoryNameSnapshot = cat.name;
+    });
+
+    const auth = await authorizeAndReserveCall(store, {
+      workspaceId: workspace.id,
+      userId: rep1.id,
+      callerIdId: callerIds[0].id,
+      contactId: contact.id,
+      destinationRaw: contact.phoneE164,
+    });
+    const init = await initiateCallFromReservation(store, {
+      workspaceId: workspace.id,
+      userId: rep1.id,
+      reservationId: auth.reservation.id,
+      webhookBaseUrl: 'https://test.ringly.local',
+    });
+
+    // Rename & soft-archive category
+    await store.withTransaction((db) => {
+      const target = db.categories.find((c) => c.id === cat.id)!;
+      target.name = 'Renamed Completely';
+      target.archived = true;
+    });
+
+    const historicalCall = store.snapshot.calls.find((c) => c.id === init.call.id)!;
+    const historicalContact = store.snapshot.contacts.find((c) => c.id === contact.id)!;
+    expect(historicalCall.categoryNameSnapshot).toBe(originalCatName);
+    expect(historicalContact.categoryNameSnapshot).toBe(originalCatName);
+  });
+
+  it('Recordings: saved recording segments persist independently of outcome logging', async () => {
+    const { store, workspace, rep1, callerIds } = await setupSandbox();
+    const auth = await authorizeAndReserveCall(store, {
+      workspaceId: workspace.id,
+      userId: rep1.id,
+      callerIdId: callerIds[0].id,
+      destinationRaw: '+15125550114',
+    });
+    const init = await initiateCallFromReservation(store, {
+      workspaceId: workspace.id,
+      userId: rep1.id,
+      reservationId: auth.reservation.id,
+      recordingRequested: true,
+      consentDecision: 'granted',
+      webhookBaseUrl: 'https://test.ringly.local',
+    });
+
+    const nowIso = new Date().toISOString();
+    await store.withTransaction((db) => {
+      const call = db.calls.find((c) => c.id === init.call.id)!;
+      call.recording = {
+        id: 'rec_test_multi',
+        providerRecordingId: null,
+        controlId: null,
+        status: 'completed',
+        durationSeconds: 18,
+        format: 'webm',
+        channels: 'mono',
+        hasRealAudio: true,
+        startedAt: nowIso,
+        segments: [
+          {
+            id: 'seg_1',
+            index: 0,
+            filename: 'call_seg_0.webm',
+            mimeType: 'audio/webm',
+            sizeBytes: 2048,
+            durationSeconds: 10,
+            startedAt: nowIso,
+            endedAt: nowIso,
+          },
+          {
+            id: 'seg_2',
+            index: 1,
+            filename: 'call_seg_1.webm',
+            mimeType: 'audio/webm',
+            sizeBytes: 1536,
+            durationSeconds: 8,
+            startedAt: nowIso,
+            endedAt: nowIso,
+          },
+        ],
+        events: [
+          { type: 'start', at: nowIso },
+          { type: 'pause', at: nowIso },
+          { type: 'resume', at: nowIso },
+          { type: 'stop', at: nowIso },
+        ],
+        retentionExpiresAt: new Date(Date.now() + 90 * 86400_000).toISOString(),
+        createdAt: nowIso,
+        stoppedConfirmedAt: nowIso,
+        deletedAt: null,
+      };
+    });
+
+    // Even before logging any outcome, recording segments are intact
+    const beforeOutcome = store.snapshot.calls.find((c) => c.id === init.call.id)!;
+    expect(beforeOutcome.outcome).toBeNull();
+    expect(beforeOutcome.recording?.segments).toHaveLength(2);
+    expect(beforeOutcome.recording?.hasRealAudio).toBe(true);
+    expect(beforeOutcome.recording?.events).toHaveLength(4);
+  });
+
+  it('Reminders: strictly private per user and due job notifies ONLY the owner', async () => {
+    const { store, workspace, admin, rep1 } = await setupSandbox();
+    const { runDueRemindersJob } = await import('../server/modules/reminder/reminder.service.ts');
+
+    const dueId = 'rem_private_test_1';
+    const nowIso = new Date().toISOString();
+    await store.withTransaction((db) => {
+      db.reminders.push({
+        id: dueId,
+        workspaceId: workspace.id,
+        ownerUserId: rep1.id,
+        title: 'Secret personal check-in',
+        notes: 'Private note',
+        type: 'custom',
+        dueAt: new Date(Date.now() - 60_000).toISOString(),
+        timezone: 'UTC',
+        status: 'pending',
+        contactId: null,
+        contactNameSnapshot: null,
+        notifiedAt: null,
+        completedAt: null,
+        createdAt: nowIso,
+        updatedAt: nowIso,
+      });
+    });
+
+    const emittedCount = await runDueRemindersJob(store);
+    expect(emittedCount).toBeGreaterThanOrEqual(1);
+
+    const repDue = store.snapshot.reminders.find((r) => r.id === dueId)!;
+    expect(repDue.notifiedAt).toBeTruthy();
+
+    // Notification MUST be strictly addressed to rep1 ONLY (zero Admin leak)
+    const dbNotifs = store.snapshot.notifications.filter(
+      (n) => n.resourceType === 'reminder' && n.resourceId === dueId
+    );
+    expect(dbNotifs).toHaveLength(1);
+    expect(dbNotifs[0].userId).toBe(rep1.id);
+    expect(dbNotifs[0].userId).not.toBe(admin.id);
+  });
+
+  it('Single Company: workspace exposes companyProfile defaults', async () => {
+    const { store, workspace } = await setupSandbox();
+    const ws = store.snapshot.workspaces.find((w) => w.id === workspace.id)!;
+    expect(ws.companyProfile).toBeDefined();
+    expect(ws.companyProfile?.name).toBe('Test Sales Org');
+  });
+});

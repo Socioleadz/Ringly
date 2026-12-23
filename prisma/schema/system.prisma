@@ -1,0 +1,47 @@
+model WebhookEvent {
+  id              String     @id @default(cuid())
+  workspaceId     String
+  providerId      ProviderId
+  providerEventId String     @unique
+  eventType       String
+  signatureValid  Boolean
+  deduplicated    Boolean    @default(false)
+  applied         Boolean    @default(false)
+  rejectedReason  String?
+  callId          String?
+  reservationId   String?
+  receivedAt      DateTime   @default(now())
+
+  @@index([workspaceId, providerId, receivedAt])
+}
+
+model Notification {
+  id          String   @id @default(cuid())
+  workspaceId String
+  userId      String
+  event       String
+  title       String
+  message     String
+  severity     String   @default("info")
+  resourceType String?
+  resourceId   String?
+  dedupeKey    String?
+  read         Boolean  @default(false)
+  createdAt    DateTime @default(now())
+
+  workspace Workspace @relation(fields: [workspaceId], references: [id], onDelete: Cascade)
+  user      User      @relation(fields: [userId], references: [id], onDelete: Restrict)
+
+  @@index([workspaceId, userId, read, createdAt])
+}
+
+model JobRun {
+  id             String   @id
+  jobName        String
+  status         String
+  processedCount Int      @default(0)
+  detail         String   @default("")
+  ranAt          DateTime @default(now())
+
+  @@index([jobName, ranAt])
+}

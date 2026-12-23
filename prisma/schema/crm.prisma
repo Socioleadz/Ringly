@@ -1,0 +1,124 @@
+model Category {
+  id          String   @id @default(cuid())
+  workspaceId String
+  name        String
+  description String   @default("")
+  archived    Boolean  @default(false)
+  createdAt   DateTime @default(now())
+  updatedAt   DateTime @updatedAt
+
+  workspace Workspace @relation(fields: [workspaceId], references: [id], onDelete: Cascade)
+  contacts  Contact[]
+
+  @@unique([workspaceId, name])
+}
+
+model Contact {
+  id                   String    @id @default(cuid())
+  workspaceId          String
+  company              String    @default("")
+  name                 String
+  jobTitle             String    @default("")
+  phoneRaw             String
+  phoneE164            String
+  mobileRaw            String    @default("")
+  mobileE164           String?
+  additionalNumbers    String[]  @default([])
+  email                String    @default("")
+  city                 String    @default("")
+  state                String    @default("")
+  country              String    @default("US")
+  timezone             String    @default("UTC")
+  website              String    @default("")
+  linkedinUrl          String    @default("")
+  categoryId           String?
+  categoryNameSnapshot String?
+  stage                String    @default("New")
+  assignedUserId       String?
+  sharedNotesJson      Json      @default("[]")
+  lastContactedAt      DateTime?
+  archived             Boolean   @default(false)
+  createdAt            DateTime  @default(now())
+  updatedAt            DateTime  @updatedAt
+
+  workspace    Workspace     @relation(fields: [workspaceId], references: [id], onDelete: Cascade)
+  category     Category?     @relation(fields: [categoryId], references: [id], onDelete: SetNull)
+  reservations Reservation[]
+  calls        Call[]
+
+  @@index([workspaceId, phoneE164])
+  @@index([workspaceId, archived, stage])
+}
+
+model FollowUp {
+  id                   String    @id @default(cuid())
+  workspaceId          String
+  userId               String
+  ownerNameSnapshot    String?
+  contactId            String?
+  contactName          String?
+  companyName          String?
+  phoneE164            String?
+  callId               String?
+  categoryId           String?
+  categoryNameSnapshot String?
+  title                String
+  outcomeTrigger       String?
+  dueAt                DateTime
+  timezone             String    @default("UTC")
+  status               String    @default("pending")
+  notes                String    @default("")
+  completedAt          DateTime?
+  createdAt            DateTime  @default(now())
+  updatedAt            DateTime  @updatedAt
+
+  workspace Workspace @relation(fields: [workspaceId], references: [id], onDelete: Cascade)
+  user      User      @relation(fields: [userId], references: [id], onDelete: Restrict)
+
+  @@index([workspaceId, userId, status, dueAt])
+}
+
+// Strictly private per-user reminders (enforced owner-only at service layer, no Admin bypass)
+model Reminder {
+  id                  String       @id @default(cuid())
+  workspaceId         String
+  ownerUserId         String
+  title               String
+  notes               String       @default("")
+  type                ReminderType @default(personal_followup)
+  dueAt               DateTime
+  timezone            String       @default("UTC")
+  status              String       @default("pending")
+  contactId           String?
+  contactNameSnapshot String?
+  completedAt         DateTime?
+  notifiedAt          DateTime?
+  createdAt           DateTime     @default(now())
+  updatedAt           DateTime     @updatedAt
+
+  workspace Workspace @relation(fields: [workspaceId], references: [id], onDelete: Cascade)
+  owner     User      @relation(fields: [ownerUserId], references: [id], onDelete: Cascade)
+
+  @@index([workspaceId, ownerUserId, status, dueAt])
+}
+
+// Strictly independent per-user scripts (never synced across accounts)
+model CallScript {
+  id          String   @id @default(cuid())
+  workspaceId String
+  ownerUserId String?
+  title       String
+  categoryId  String?
+  opening     String
+  sections    Json     @default("[]")
+  objections  Json     @default("[]")
+  closing     String   @default("")
+  archived    Boolean  @default(false)
+  createdAt   DateTime @default(now())
+  updatedAt   DateTime @updatedAt
+
+  workspace Workspace @relation(fields: [workspaceId], references: [id], onDelete: Cascade)
+  owner     User?     @relation(fields: [ownerUserId], references: [id], onDelete: SetNull)
+
+  @@index([workspaceId, ownerUserId, archived])
+}

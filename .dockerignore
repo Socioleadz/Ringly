@@ -1,0 +1,36 @@
+
+# Dependencies
+node_modules/
+
+# Build output
+dist/
+dev-dist/
+coverage/
+
+# Local data and temporary files
+.data/
+tmp/
+temp/
+
+# Git
+.git/
+.gitignore
+
+# Environment variables and secrets
+.env
+.env.*
+!.env.example
+
+# Archives and logs
+*.zip
+*.log
+
+# AI Studio local files
+.aistudio/
+
+# OS files
+.DS_Store
+Thumbs.db
+
+# Exclude public assets
+public/assets/

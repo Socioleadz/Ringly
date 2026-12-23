@@ -1,0 +1,88 @@
+model User {
+  id                   String     @id @default(cuid())
+  workspaceId          String
+  email                String     @unique
+  name                 String
+  jobTitle             String     @default("")
+  role                 UserRole   @default(USER)
+  status               UserStatus @default(ACTIVE)
+  emailVerified        Boolean    @default(false)
+  passwordHash         String
+  sessionVersion       Int        @default(1)
+  themePreference      String     @default("system")
+  timezone             String     @default("UTC")
+  defaultCallerIdId    String?
+  dailyTarget          Int        @default(30)
+  dailyMeetingTarget   Int        @default(3)
+  mfaEnabled           Boolean    @default(false)
+  mfaSecretEncrypted   String?
+  recoveryCodeHashes   String[]   @default([])
+  notificationsEnabled Boolean    @default(true)
+  createdAt            DateTime   @default(now())
+  updatedAt            DateTime   @updatedAt
+  deletedAt            DateTime?
+
+  workspace           Workspace            @relation(fields: [workspaceId], references: [id], onDelete: Cascade)
+  calls               Call[]
+  reservations        Reservation[]
+  followUps           FollowUp[]
+  reminders           Reminder[]
+  scripts             CallScript[]
+  notifications       Notification[]
+  refreshTokens       RefreshToken[]
+  passwordResetTokens PasswordResetToken[]
+
+  @@index([workspaceId, status])
+}
+
+model Invitation {
+  id             String    @id @default(cuid())
+  workspaceId    String
+  email          String
+  name           String
+  role           UserRole  @default(USER)
+  tokenHash      String    @unique
+  deliveryMode   String    @default("manual_link")
+  deliveryStatus String    @default("pending")
+  lastError      String?
+  invitedById    String
+  expiresAt      DateTime
+  usedAt         DateTime?
+  createdAt      DateTime  @default(now())
+
+  workspace Workspace @relation(fields: [workspaceId], references: [id], onDelete: Cascade)
+
+  @@index([workspaceId, email])
+}
+
+model RefreshToken {
+  id             String    @id @default(cuid())
+  userId         String
+  workspaceId    String
+  tokenHash      String    @unique
+  sessionVersion Int
+  expiresAt      DateTime
+  revokedAt      DateTime?
+  createdAt      DateTime  @default(now())
+
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@index([userId, expiresAt])
+  @@index([workspaceId, revokedAt])
+}
+
+model PasswordResetToken {
+  id          String    @id @default(cuid())
+  userId      String
+  workspaceId String
+  tokenHash       String    @unique
+  mode            String    @default("manual_link")
+  createdByUserId String?
+  expiresAt       DateTime
+  usedAt          DateTime?
+  createdAt       DateTime  @default(now())
+
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@index([userId, expiresAt])
+}

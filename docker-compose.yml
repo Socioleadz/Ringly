@@ -1,0 +1,35 @@
+services:
+  ringly:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    container_name: ringly-app
+    restart: unless-stopped
+    ports:
+      - "${PORT:-3000}:3000"
+    environment:
+      NODE_ENV: production
+      PORT: 3000
+      APP_URL: ${APP_URL:-http://localhost:3000}
+      # Required Neon PostgreSQL connection strings (no local disk fallback exists)
+      DATABASE_URL: ${DATABASE_URL}
+      DIRECT_URL: ${DIRECT_URL}
+      # Generate strong random secrets (>= 32 chars) in .env
+      ENCRYPTION_KEY: ${ENCRYPTION_KEY}
+      JWT_ACCESS_SECRET: ${JWT_ACCESS_SECRET}
+      JWT_REFRESH_SECRET: ${JWT_REFRESH_SECRET}
+      # Optional transactional email delivery (Resend)
+      RESEND_API_KEY: ${RESEND_API_KEY:-}
+      RESEND_FROM_EMAIL: ${RESEND_FROM_EMAIL:-}
+      # Optional carrier webhook verification secrets
+      SIGNALWIRE_WEBHOOK_SECRET: ${SIGNALWIRE_WEBHOOK_SECRET:-}
+      TWILIO_WEBHOOK_SECRET: ${TWILIO_WEBHOOK_SECRET:-}
+      TELNYX_PUBLIC_KEY: ${TELNYX_PUBLIC_KEY:-}
+      PLIVO_WEBHOOK_SECRET: ${PLIVO_WEBHOOK_SECRET:-}
+      VONAGE_WEBHOOK_SECRET: ${VONAGE_WEBHOOK_SECRET:-}
+    healthcheck:
+      test: ["CMD-SHELL", "wget -qO- http://localhost:3000/api/health/ready || exit 1"]
+      interval: 30s
+      timeout: 5s
+      start_period: 20s
+      retries: 3

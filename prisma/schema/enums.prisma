@@ -1,0 +1,47 @@
+enum WorkspaceType {
+  INDIVIDUAL
+  COMPANY
+}
+
+enum UserRole {
+  ADMIN
+  USER
+}
+
+enum UserStatus {
+  ACTIVE
+  INVITED
+  DEACTIVATED
+  DELETED
+}
+
+enum ProviderId {
+  signalwire
+  twilio
+  telnyx
+  plivo
+  vonage
+}
+
+enum ReservationState {
+  reserved
+  initiating
+  active
+  uncertain
+  released
+  expired
+}
+
+enum CallDirection {
+  outbound
+  inbound
+}
+
+enum ReminderType {
+  personal_followup
+  callback
+  task
+  target_goal
+  activity
+  custom
+}

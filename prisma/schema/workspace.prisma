@@ -1,0 +1,63 @@
+model Workspace {
+  id                      String        @id @default(cuid())
+  name                    String
+  type                    WorkspaceType
+  ownerUserId             String?
+  outboundSuspended       Boolean       @default(false)
+  outboundSuspendedReason String?
+  settingsJson            Json
+  companyProfileJson      Json?
+  createdAt               DateTime      @default(now())
+  updatedAt               DateTime      @updatedAt
+
+  users               User[]
+  invitations         Invitation[]
+  contacts            Contact[]
+  categories          Category[]
+  providerConnections ProviderConnection[]
+  callerIds           CallerIdNumber[]
+  suppressionEntries  SuppressionEntry[]
+  recordingPolicies   RecordingPolicy[]
+  reservations        Reservation[]
+  calls               Call[]
+  voicemails          Voicemail[]
+  followUps           FollowUp[]
+  reminders           Reminder[]
+  scripts             CallScript[]
+  targets             Target[]
+  notifications       Notification[]
+  auditLogs           AuditLog[]
+}
+
+model Target {
+  id            String   @id @default(cuid())
+  workspaceId   String
+  scope         String
+  userId        String?
+  period        String   @default("daily")
+  callTarget    Int
+  meetingTarget Int      @default(0)
+  updatedAt     DateTime @updatedAt
+
+  workspace Workspace @relation(fields: [workspaceId], references: [id], onDelete: Cascade)
+
+  @@index([workspaceId, scope, userId, period])
+}
+
+model AuditLog {
+  id             String   @id @default(cuid())
+  workspaceId    String
+  actorUserId    String?
+  actorName      String
+  actorRole      String
+  action         String
+  resourceType   String
+  resourceId     String?
+  metadataJson   Json     @default("{}")
+  requestContext String   @default("api")
+  createdAt      DateTime @default(now())
+
+  workspace Workspace @relation(fields: [workspaceId], references: [id], onDelete: Cascade)
+
+  @@index([workspaceId, createdAt])
+}

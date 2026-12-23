@@ -1,0 +1,38 @@
+services:
+  - type: web
+    name: ringly-web
+    env: docker
+    plan: free
+    healthCheckPath: /api/health/ready
+    autoDeploy: true
+    envVars:
+      - key: NODE_ENV
+        value: production
+      - key: PORT
+        value: "3000"
+      - key: DATABASE_URL
+        sync: false
+      - key: DIRECT_URL
+        sync: false
+      - key: ENCRYPTION_KEY
+        generateValue: true
+      - key: JWT_ACCESS_SECRET
+        generateValue: true
+      - key: JWT_REFRESH_SECRET
+        generateValue: true
+      - key: APP_URL
+        sync: false
+      - key: RESEND_API_KEY
+        sync: false
+      - key: RESEND_FROM_EMAIL
+        sync: false
+      - key: SIGNALWIRE_WEBHOOK_SECRET
+        sync: false
+      - key: TWILIO_WEBHOOK_SECRET
+        sync: false
+      - key: TELNYX_PUBLIC_KEY
+        sync: false
+      - key: PLIVO_WEBHOOK_SECRET
+        sync: false
+      - key: VONAGE_WEBHOOK_SECRET
+        sync: false

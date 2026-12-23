@@ -1,0 +1,6 @@
+{
+  "name": "Ringly",
+  "description": "Self-hosted browser-based sales calling softphone and CRM platform with multi-provider telephony (SignalWire, Twilio, Telnyx, Plivo, Vonage), server-authorized calling, real-time reservations, compliance enforcement, and team analytics.",
+  "requestFramePermissions": ["microphone"],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

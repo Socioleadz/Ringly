@@ -1,0 +1,209 @@
+model ProviderConnection {
+  id                       String     @id @default(cuid())
+  workspaceId              String
+  providerId               ProviderId
+  displayName              String
+  mode                     String     @default("sandbox")
+  enabled                  Boolean    @default(true)
+  status                   String     @default("unconfigured")
+  encryptedCredentials       String?
+  credentialFieldsConfigured String[]   @default([])
+  webhookUrlPath             String
+  providerSpendCapUsd        Decimal?   @db.Decimal(12, 4)
+  geoPermissionsConfigured   String[]   @default([])
+  lastVerifiedAt             DateTime?
+  lastError                  String?
+  createdAt                  DateTime   @default(now())
+  updatedAt                  DateTime   @updatedAt
+
+  workspace Workspace        @relation(fields: [workspaceId], references: [id], onDelete: Cascade)
+  callerIds CallerIdNumber[]
+
+  @@unique([workspaceId, providerId])
+}
+
+model CallerIdNumber {
+  id                         String     @id @default(cuid())
+  workspaceId                String
+  providerConnectionId       String
+  providerId                 ProviderId
+  phoneE164                  String
+  label                      String
+  country                    String
+  numberType                 String     @default("local")
+  inboundCapable             Boolean    @default(true)
+  outboundCapable            Boolean    @default(true)
+  approvedForOutbound        Boolean    @default(false)
+  approvedByUserId           String?
+  approvedAt                 DateTime?
+  status                     String     @default("pending_approval")
+  isSharedPool               Boolean    @default(false)
+  assignedUserIds            String[]   @default([])
+  permittedCountries         String[]   @default([])
+  providerPermittedCountries String[]   @default([])
+  rateVerified               Boolean    @default(true)
+  createdAt                  DateTime   @default(now())
+  updatedAt                  DateTime   @updatedAt
+
+  workspace          Workspace          @relation(fields: [workspaceId], references: [id], onDelete: Cascade)
+  providerConnection ProviderConnection @relation(fields: [providerConnectionId], references: [id], onDelete: Restrict)
+  reservations       Reservation[]
+
+  @@unique([workspaceId, phoneE164])
+}
+
+// Partial unique index uniq_active_suppression_per_workspace_phone is defined in prisma/migrations/0002_concurrency_indexes/migration.sql
+model SuppressionEntry {
+  id                 String    @id @default(cuid())
+  workspaceId        String
+  phoneE164          String
+  reason             String
+  note               String    @default("")
+  addedByUserId      String
+  addedByName        String    @default("")
+  externalLegalBlock Boolean   @default(false)
+  active             Boolean   @default(true)
+  removedByUserId    String?
+  removedReason      String?
+  removedAt          DateTime?
+  createdAt          DateTime  @default(now())
+
+  workspace Workspace @relation(fields: [workspaceId], references: [id], onDelete: Cascade)
+
+  @@index([workspaceId, phoneE164, active])
+}
+
+model RecordingPolicy {
+  id                String   @id @default(cuid())
+  workspaceId       String
+  jurisdiction      String
+  label             String
+  version           Int      @default(1)
+  consentMethod     String   @default("disabled")
+  announcementText  String   @default("")
+  enabled           Boolean  @default(false)
+  legalApprovalNote String   @default("")
+  updatedAt         DateTime @updatedAt
+
+  workspace Workspace @relation(fields: [workspaceId], references: [id], onDelete: Cascade)
+
+  @@unique([workspaceId, jurisdiction])
+}
+
+// Partial unique indexes uniq_active_outbound_* are defined in prisma/migrations/0002_concurrency_indexes/migration.sql
+model Reservation {
+  id                        String           @id @default(cuid())
+  workspaceId               String
+  userId                    String
+  callerIdId                String
+  providerConnectionId      String           @default("")
+  providerId                ProviderId
+  contactId                 String?
+  destinationE164           String
+  destinationCountry        String
+  state                     ReservationState @default(reserved)
+  estimatedRatePerMinuteUsd Decimal          @db.Decimal(10, 5)
+  maxDurationSeconds        Int
+  heldAmountUsd             Decimal          @db.Decimal(12, 4)
+  actualCostUsd             Decimal?         @db.Decimal(12, 4)
+  providerCallId            String?
+  callId                    String?
+  expiresAt                 DateTime
+  initiatingAt              DateTime?
+  activatedAt               DateTime?
+  releasedAt                DateTime?
+  releaseReason             String?
+  createdAt                 DateTime         @default(now())
+  updatedAt                 DateTime         @updatedAt
+
+  workspace Workspace      @relation(fields: [workspaceId], references: [id], onDelete: Cascade)
+  user      User           @relation(fields: [userId], references: [id], onDelete: Restrict)
+  callerId  CallerIdNumber @relation(fields: [callerIdId], references: [id], onDelete: Restrict)
+  contact   Contact?       @relation(fields: [contactId], references: [id], onDelete: SetNull)
+
+  @@index([workspaceId, state, expiresAt])
+}
+
+model Call {
+  id                   String        @id @default(cuid())
+  workspaceId          String
+  reservationId        String?
+  direction            CallDirection
+  userId                    String
+  userName                  String        @default("")
+  userNameSnapshot          String?
+  contactId                 String?
+  contactName               String        @default("")
+  contactNameSnapshot       String?
+  companyName               String        @default("")
+  companyNameSnapshot       String?
+  categoryId                String?
+  categoryNameSnapshot      String?
+  callerIdId                String
+  callerIdE164              String
+  providerId                ProviderId
+  providerConnectionId      String        @default("")
+  providerCallId            String?
+  destinationE164           String
+  destinationCountry        String
+  status                    String
+  statusHistoryJson         Json          @default("[]")
+  startedAt                 DateTime      @default(now())
+  answeredAt                DateTime?
+  endedAt                   DateTime?
+  durationSeconds           Int           @default(0)
+  outcome                   String?
+  privateNotes              String        @default("")
+  estimatedRatePerMinuteUsd Decimal       @default(0) @db.Decimal(10, 5)
+  heldAmountUsd             Decimal       @default(0) @db.Decimal(12, 4)
+  actualCostUsd             Decimal?      @db.Decimal(12, 4)
+  billedReconciled          Boolean       @default(false)
+  consentJson               Json?
+  recordingJson             Json?
+  callbackRoutingReason     String?
+  deletedAt                 DateTime?
+  createdAt                 DateTime      @default(now())
+  updatedAt                 DateTime      @updatedAt
+
+  workspace Workspace @relation(fields: [workspaceId], references: [id], onDelete: Cascade)
+  user      User      @relation(fields: [userId], references: [id], onDelete: Restrict)
+  contact   Contact?  @relation(fields: [contactId], references: [id], onDelete: SetNull)
+
+  @@index([workspaceId, userId, startedAt])
+  @@index([workspaceId, destinationE164])
+}
+
+model Voicemail {
+  id              String     @id @default(cuid())
+  workspaceId     String
+  providerId      ProviderId
+  callerIdId      String
+  callerIdE164    String
+  fromE164        String
+  contactId       String?
+  contactName     String?
+  routedUserId    String?
+  routingReason   String     @default("")
+  durationSeconds Int        @default(0)
+  transcript      String     @default("")
+  listened        Boolean    @default(false)
+  createdAt       DateTime   @default(now())
+
+  workspace Workspace @relation(fields: [workspaceId], references: [id], onDelete: Cascade)
+
+  @@index([workspaceId, routedUserId, createdAt])
+}
+
+model RecordingAudioSegment {
+  id          String   @id
+  workspaceId String
+  callId      String
+  filename    String
+  mimeType    String
+  sizeBytes   Int
+  data        Bytes
+  createdAt   DateTime @default(now())
+
+  @@unique([callId, filename])
+  @@index([workspaceId, callId])
+}
