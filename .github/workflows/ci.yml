@@ -1,3 +1,4 @@
+
 name: Ringly CI
 
 on:
@@ -9,13 +10,21 @@ on:
 jobs:
   verify:
     runs-on: ubuntu-latest
+
     steps:
       - uses: actions/checkout@v4
+
       - uses: actions/setup-node@v4
         with:
           node-version: 22
           cache: npm
+
       - run: npm ci
+
+      # Generate Prisma Client before TypeScript checks
+      - name: Generate Prisma Client
+        run: npx prisma generate --config prisma.config.ts
+
       - run: npm run lint
       - run: npm test
       - run: npm run build
