@@ -6,7 +6,8 @@ Ringly is a full-stack TypeScript monorepo serving a React 19 SPA and an Express
 
 ```
 Browser (React 19 + Vite + Tailwind CSS v4)
-  ├── Pages → Components → Hooks → Services → API (src/api/httpClient.ts)
+  ├── Pages → Components → Hooks → Services → API (src/api/httpClient.ts via axios)
+  ├── WebRTC Manager (src/services/webrtc.service.ts + src/hooks/useWebRTC.ts)
   ├── Client URL Router (pushState / popstate in src/App.tsx)
   ├── In-memory Access Token + HttpOnly Refresh Cookie (CSRF-protected)
   ├── localStorage limited strictly to UI theme preference ("ringly-theme")
@@ -16,11 +17,11 @@ Browser (React 19 + Vite + Tailwind CSS v4)
           ▼  HTTPS / WSS (same-origin, Cache-Control: no-store on all /api/* responses)
 Express + Socket.IO Server (server.ts)
   ├── Startup Gate: validateStartupEnv() + verifyDatabaseConnection() (SELECT 1 + 23 tables)
-  ├── Helmet security headers + cookie-parser + raw body bypass for webhooks & audio uploads
+  ├── Helmet security headers + cookie-parser + raw body & urlencoded webhook parsing
   ├── Strict Modular MVC API (server/routes/index.ts → server/modules/<domain>/)
   │     └── Routes → Validations (Zod) → Controllers → Services → Database (PgRinglyStore)
-  ├── Telephony Provider Adapters (server/providers/adapters.ts)
-  │     └── SignalWire · Twilio · Telnyx · Plivo · Vonage
+  ├── Live-Only Telephony Provider Modules (server/providers/adapters.ts)
+  │     └── signalwire · twilio · telnyx · plivo · vonage (all REST calls via axios)
   ├── Global Error Middleware (server/middleware/error.middleware.ts)
   │     └── Maps DB outages → 503 DATABASE_UNAVAILABLE, P2002/P2003 → 409, P2025 → 404
   └── Strict PostgreSQL Store (server/database/pgStore.ts + prisma.ts + mappers.ts)
@@ -96,3 +97,11 @@ Socket.IO authenticates clients using the short-lived JWT access token passed vi
   - `0002_concurrency_indexes` — partial unique concurrency indexes
   - `0003_domain_expansion_and_checks` — reminders, tokens, voicemail, snapshots, and CHECK constraints
   - `0004_strict_postgres_storage` — additive columns, `RecordingAudioSegment` (`BYTEA`), and `JobRun`
+  - `0005_live_calling_only` — switches `ProviderConnection.mode` to `'live'`, adds Answer/capability/webhook columns, and marks all existing `CallerIdNumber` records as `isSharedPool = true` (global availability)
+
+## Live Provider Integration & Global Number Pool
+
+- **Zero Sandbox / Simulation:** All synthetic WAV generation (`server/utils/audio.ts`), sandbox provider modes, and simulation endpoints have been removed. Unconfigured providers fail closed with `PROVIDER_CREDENTIALS_MISSING`.
+- **Encrypted Credential Storage:** Provider secrets are encrypted via `AES-256-GCM` in `ProviderConnection.encryptedCredentials` and decrypted only in-memory inside server services for token minting, REST calling, recording control/download, and webhook verification.
+- **Global Phone Numbers:** Every approved caller ID number is available to all active workspace users; individual user assignment gating has been removed from bootstrap, authorization, and Admin UI.
+- **HTTP Transport Standardization:** All frontend API calls (`src/api/httpClient.ts`) and backend provider REST/media calls use `axios`.

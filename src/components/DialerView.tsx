@@ -11,7 +11,6 @@ import {
   Pause,
   Play,
   Square,
-  PhoneIncoming,
   Clock,
   Check,
   X,
@@ -27,8 +26,10 @@ import {
 } from 'lucide-react';
 import { toast } from 'sonner';
 import { useCalls } from '../hooks/useCalls';
+import { useWebRTC } from '../hooks/useWebRTC';
 import { useScripts } from '../hooks/useScripts';
 import { useContacts } from '../hooks/useContacts';
+import type { BrowserTokenPayload } from '../services/call.service';
 import { formatDuration, formatLocalTime, OUTCOME_LABELS, playDtmfTone } from '../lib/dtmf';
 import { BootstrapPayload, CallOutcome, CallRecord, Contact } from '../lib/types';
 import { AudioPlayerModal, RecordingGrant, UserAvatar } from './AudioPlayerModal';
@@ -101,11 +102,11 @@ export const DialerView: React.FC<DialerViewProps> = ({
     initiateCall,
     completeCall,
     cancelReservation,
-    simulateIncoming,
     controlRecording,
     uploadRecordingSegment,
     requestRecordingAccess,
   } = useCalls();
+  const { webrtcStatus, connectWebRTC, hangupWebRTC, disconnectWebRTC } = useWebRTC();
   const { updateScript } = useScripts();
   const { updateContact } = useContacts();
   const userTz = data.user.timezone || Intl.DateTimeFormat().resolvedOptions().timeZone || 'UTC';
@@ -144,7 +145,7 @@ export const DialerView: React.FC<DialerViewProps> = ({
   const [callbackDate, setCallbackDate] = useState('');
   const [micState, setMicState] = useState<'unknown' | 'granted' | 'denied'>('unknown');
   const [micError, setMicError] = useState<string | null>(null);
-  const [simulateLostResp, setSimulateLostResp] = useState(false);
+  const [browserToken, setBrowserToken] = useState<BrowserTokenPayload | null>(null);
 
   // Live microphone & multi-segment MediaRecorder state
   const [liveStream, setLiveStream] = useState<MediaStream | null>(null);
@@ -449,6 +450,10 @@ export const DialerView: React.FC<DialerViewProps> = ({
       setReservationExpiresAt(res.reservation.expiresAt);
       setHeldUsd(res.reservation.heldAmountUsd);
       setRecordingPolicy(res.recordingPolicy);
+      setBrowserToken(res.browserToken ?? null);
+      if (res.browserTokenError) {
+        setAuthError(res.browserTokenError);
+      }
       if (res.recentlyContactedWarning && res.recentlyContactedAt) {
         setRecentWarning(`Recently dialed on ${new Date(res.recentlyContactedAt).toLocaleString()}.`);
       }
@@ -470,7 +475,6 @@ export const DialerView: React.FC<DialerViewProps> = ({
         recordingRequested: Boolean(recordingPolicy?.enabled && consentDecision !== 'refused'),
         consentDecision,
         dtmfDigit: consentDecision === 'granted' && recordingPolicy?.method === 'dtmf_keypress' ? '1' : consentDecision === 'refused' ? '2' : undefined,
-        simulateLostProviderResponse: simulateLostResp,
       });
       setActiveCall(res.call);
       activeCallRef.current = res.call;
@@ -485,15 +489,23 @@ export const DialerView: React.FC<DialerViewProps> = ({
       if (res.reservation.state === 'uncertain') {
         setPhase('idle');
         setReservationId(null);
-        setAuthError('Lost provider response simulated: reservation held in UNCERTAIN state pending Admin release.');
+        setBrowserToken(null);
+        setAuthError('Provider response timed out: reservation held in UNCERTAIN state pending Admin verification.');
         toast.warning('Reservation held in UNCERTAIN state.');
         return;
       }
       if (res.call.status === 'failed') {
         setPhase('idle');
         setReservationId(null);
+        setBrowserToken(null);
         setAuthError('Provider rejected origination. Reservation released.');
         return;
+      }
+
+      if (browserToken) {
+        connectWebRTC(browserToken).catch((err) => {
+          toast.error(err instanceof Error ? err.message : 'WebRTC audio session failed to connect.');
+        });
       }
 
       setPhase('active');
@@ -504,6 +516,8 @@ export const DialerView: React.FC<DialerViewProps> = ({
     } catch (err) {
       setPhase('idle');
       setReservationId(null);
+      setBrowserToken(null);
+      disconnectWebRTC();
       const msg = err instanceof Error ? err.message : 'Failed to initiate call.';
       setAuthError(msg);
       toast.error(msg);
@@ -517,6 +531,8 @@ export const DialerView: React.FC<DialerViewProps> = ({
     } catch {
       // ignore if expired
     }
+    disconnectWebRTC();
+    setBrowserToken(null);
     setReservationId(null);
     setPhase('idle');
     onRefresh();
@@ -555,6 +571,8 @@ export const DialerView: React.FC<DialerViewProps> = ({
   };
 
   const handleEndCall = async () => {
+    hangupWebRTC();
+    setBrowserToken(null);
     // Persist any active audio segment BEFORE moving to Log Outcome (works even if user never logs outcome!)
     await flushCurrentSegment(true);
     releaseMicStream();
@@ -604,22 +622,6 @@ export const DialerView: React.FC<DialerViewProps> = ({
     setRunIndex(nextIdx);
     onSelectContact(data.contacts[nextIdx]);
     setAuthError(null);
-  };
-
-  const handleSimulateIncoming = async () => {
-    if (!activeCallerId) return;
-    const fromNumber = matchedContact?.phoneE164 || '+15125550114';
-    try {
-      const res = await simulateIncoming({
-        from: fromNumber,
-        toCallerIdE164: activeCallerId.phoneE164,
-        providerId: activeCallerId.providerId,
-      });
-      toast.info(`Callback routed to ${res.routedUserName}: ${res.routingReason}`);
-      onRefresh();
-    } catch (err) {
-      toast.error(err instanceof Error ? err.message : 'Incoming routing test failed.');
-    }
   };
 
   const handlePlayRecording = async (call: CallRecord) => {
@@ -1137,14 +1139,11 @@ export const DialerView: React.FC<DialerViewProps> = ({
             <Mic className={`w-3.5 h-3.5 ${micState === 'granted' ? 'text-emerald-500' : micState === 'denied' ? 'text-rose-500' : 'text-neutral-400'}`} />
             {micState === 'granted' ? 'Mic ready' : micState === 'denied' ? 'Mic blocked' : 'Test mic'}
           </button>
-          <button
-            type="button"
-            onClick={handleSimulateIncoming}
-            className="inline-flex items-center gap-1.5 rounded-lg border border-neutral-200 dark:border-neutral-800 bg-white dark:bg-[#0f0f0f] hover:bg-neutral-50 dark:hover:bg-neutral-900 px-3 py-1.5 text-xs font-medium text-neutral-700 dark:text-neutral-200 cursor-pointer"
-          >
-            <PhoneIncoming className="w-3.5 h-3.5 text-neutral-400" />
-            Test inbound
-          </button>
+          {webrtcStatus.state !== 'idle' && (
+            <span className="inline-flex items-center gap-1.5 rounded-lg border border-neutral-200 dark:border-neutral-800 bg-white dark:bg-[#0f0f0f] px-3 py-1.5 text-xs font-medium text-neutral-600 dark:text-neutral-300">
+              WebRTC: {webrtcStatus.state}
+            </span>
+          )}
           <button
             type="button"
             onClick={() => {
@@ -1463,16 +1462,8 @@ export const DialerView: React.FC<DialerViewProps> = ({
                   )}
 
                   <div className="pt-2 border-t border-neutral-100 dark:border-neutral-800 flex items-center justify-between text-[11px] text-neutral-400">
-                    <span>Test: +18005550199 · 911</span>
-                    <label className="inline-flex items-center gap-1.5 cursor-pointer shrink-0">
-                      <input
-                        type="checkbox"
-                        checked={simulateLostResp}
-                        onChange={(e) => setSimulateLostResp(e.target.checked)}
-                        className="rounded border-neutral-300 accent-emerald-600"
-                      />
-                      Hold test
-                    </label>
+                    <span>Live multi-provider calling · Policy checks enforced</span>
+                    <span>{activeCallerId ? `${activeCallerId.providerId.toUpperCase()} ready` : 'No line selected'}</span>
                   </div>
                 </div>
               </>

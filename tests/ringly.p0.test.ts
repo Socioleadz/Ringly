@@ -1,8 +1,10 @@
+import axios from 'axios';
 import crypto from 'crypto';
-import { describe, expect, it } from 'vitest';
-import { sanitizeCsvCell, signJwt } from '../server/utils/crypto.ts';
+import twilio from 'twilio';
+import plivo from 'plivo';
+import { afterEach, describe, expect, it, vi } from 'vitest';
+import { encryptSecret, sanitizeCsvCell, signJwt, signJwtRs256, verifyJwtRs256 } from '../server/utils/crypto.ts';
 import { normalizePhoneE164 } from '../server/utils/phone.ts';
-import { synthesizeCallRecordingWav } from '../server/utils/audio.ts';
 import { getProviderAdapter } from '../server/providers/adapters.ts';
 import type { RinglyStore } from '../server/database/index.ts';
 import { createTestWorkspace } from './helpers.ts';
@@ -13,11 +15,15 @@ import {
   routeIncomingCall,
   runReservationExpiryJob,
 } from '../server/modules/call/call.service.ts';
-import { deactivateAndOffboardUser } from '../server/modules/user/user.service.ts';
 import { importContactsRows } from '../server/modules/contact/contact.service.ts';
+import { deactivateAndOffboardUser } from '../server/modules/user/user.service.ts';
 import { processProviderWebhook } from '../server/modules/webhook/webhook.service.ts';
 
-async function setupSandbox() {
+afterEach(() => {
+  vi.restoreAllMocks();
+});
+
+async function setupWorkspace() {
   const rawStore = new TestInMemoryStore();
   const store = rawStore as unknown as RinglyStore & { snapshot: TestInMemoryStore['snapshot'] };
   const { workspace, admin, users } = await createTestWorkspace(rawStore, 'Test Sales Org');
@@ -28,9 +34,40 @@ async function setupSandbox() {
   return { store, workspace, admin, rep1, rep2, callerIds, contacts };
 }
 
+async function configureLiveSignalWireForTest(
+  store: RinglyStore,
+  workspaceId: string
+) {
+  await store.withTransaction((db) => {
+    const conn = db.providerConnections.find(
+      (p) => p.workspaceId === workspaceId && p.providerId === 'signalwire'
+    )!;
+    conn.status = 'connected';
+    conn.encryptedCredentials = encryptSecret(
+      JSON.stringify({
+        projectId: 'proj_unit_test',
+        apiToken: 'token_unit_test',
+        spaceUrl: 'unit-test.signalwire.com',
+        signingKey: 'test_sw_secret',
+      })
+    );
+  });
+}
+
+function mockLiveSignalWireAccepted() {
+  return vi.spyOn(axios, 'post').mockResolvedValue({
+    data: { sid: 'sw_live_test_sid_001', status: 'queued' },
+  });
+}
+
+function mockLiveProviderTimeout() {
+  const err = new axios.AxiosError('timeout of 15000ms exceeded', 'ECONNABORTED');
+  return vi.spyOn(axios, 'post').mockRejectedValue(err);
+}
+
 describe('Ringly P0 & P1 Acceptance Suite', () => {
   it('P0 #1: rejects tampered destination or callerId after authorization', async () => {
-    const { store, workspace, rep1, callerIds } = await setupSandbox();
+    const { store, workspace, rep1, callerIds } = await setupWorkspace();
     const auth = await authorizeAndReserveCall(store, {
       workspaceId: workspace.id,
       userId: rep1.id,
@@ -59,15 +96,32 @@ describe('Ringly P0 & P1 Acceptance Suite', () => {
     ).rejects.toThrow(/Caller ID cannot be changed/i);
   });
 
-  it('P0 #2: browser calling tokens strictly disallow direct PSTN dialing', () => {
-    for (const pid of ['signalwire', 'twilio', 'telnyx', 'plivo', 'vonage'] as const) {
-      const token = getProviderAdapter(pid).createBrowserToken('usr_1', 'ws_1', 'sandbox');
-      expect(token.pstnDirectDialAllowed).toBe(false);
-    }
+  it('P0 #2: browser token generation fails closed without credentials and issues real Twilio VoiceGrant JWT with credentials', async () => {
+    await expect(getProviderAdapter('twilio').createBrowserToken('usr_1', 'ws_1', null)).rejects.toThrow(/requires/i);
+    const tok = await getProviderAdapter('twilio').createBrowserToken('usr_1', 'ws_1', {
+      accountSid: `AC${"0".repeat(32)}`,
+      apiKeySid: `SK${"0".repeat(32)}`,
+      apiKeySecret: 'secret_value_for_unit_test_only',
+      twimlAppSid: `AP${"0".repeat(32)}`,
+    });
+    expect(tok.pstnDirectDialAllowed).toBe(false);
+    expect(tok.token.split('.')).toHaveLength(3);
+  });
+
+  it('P0 #2b: Vonage RS256 JWT signing & verification works with generated PEM keys', () => {
+    const { publicKey, privateKey } = crypto.generateKeyPairSync('rsa', {
+      modulusLength: 2048,
+      publicKeyEncoding: { type: 'spki', format: 'pem' },
+      privateKeyEncoding: { type: 'pkcs8', format: 'pem' },
+    });
+    const jwt = signJwtRs256({ application_id: 'app-123', sub: 'agent_1' }, privateKey, 300);
+    const verified = verifyJwtRs256<{ application_id: string; sub: string }>(jwt, publicKey);
+    expect(verified?.application_id).toBe('app-123');
+    expect(verified?.sub).toBe('agent_1');
   });
 
   it('P0 #3: suppressed number is blocked before provider call', async () => {
-    const { store, workspace, rep1, callerIds } = await setupSandbox();
+    const { store, workspace, rep1, callerIds } = await setupWorkspace();
     // +18005550199 is seeded as suppressed
     await expect(
       authorizeAndReserveCall(store, {
@@ -80,7 +134,7 @@ describe('Ringly P0 & P1 Acceptance Suite', () => {
   });
 
   it('P0 #4: two users concurrently calling the same destination — exactly one succeeds', async () => {
-    const { store, workspace, rep1, rep2, callerIds } = await setupSandbox();
+    const { store, workspace, rep1, rep2, callerIds } = await setupWorkspace();
     const results = await Promise.allSettled([
       authorizeAndReserveCall(store, {
         workspaceId: workspace.id,
@@ -102,7 +156,7 @@ describe('Ringly P0 & P1 Acceptance Suite', () => {
   });
 
   it('P0 #5: two users concurrently requesting the same caller ID — exactly one succeeds', async () => {
-    const { store, workspace, rep1, rep2, callerIds } = await setupSandbox();
+    const { store, workspace, rep1, rep2, callerIds } = await setupWorkspace();
     const results = await Promise.allSettled([
       authorizeAndReserveCall(store, {
         workspaceId: workspace.id,
@@ -122,7 +176,10 @@ describe('Ringly P0 & P1 Acceptance Suite', () => {
   });
 
   it('P0 #6: verifies webhook signatures for all 5 providers & deduplicates repeats', async () => {
-    const { store, workspace, rep1, callerIds } = await setupSandbox();
+    const { store, workspace, rep1, callerIds } = await setupWorkspace();
+    await configureLiveSignalWireForTest(store, workspace.id);
+    mockLiveSignalWireAccepted();
+
     const auth = await authorizeAndReserveCall(store, {
       workspaceId: workspace.id,
       userId: rep1.id,
@@ -143,8 +200,10 @@ describe('Ringly P0 & P1 Acceptance Suite', () => {
       event_type: 'call.completed',
       reservationId: auth.reservation.id,
       call_id: init.call.providerCallId,
-      duration: 60,
-      costUsd: 0.015,
+      CallSid: init.call.providerCallId,
+      CallStatus: 'completed',
+      CallDuration: 60,
+      Price: '0.015',
     };
     const rawBody = JSON.stringify(payload);
     const sig = crypto.createHmac('sha256', swSecret).update(url + rawBody).digest('hex');
@@ -172,9 +231,22 @@ describe('Ringly P0 & P1 Acceptance Suite', () => {
     expect(dup.deduplicated).toBe(true);
     expect(dup.applied).toBe(false);
 
-    // Verify Twilio HMAC-SHA1
-    const twSig = crypto.createHmac('sha1', 'tw_sec').update(url + rawBody).digest('base64');
-    expect(getProviderAdapter('twilio').verifyWebhookSignature({ url, rawBody, headers: { 'x-twilio-signature': twSig }, signingSecret: 'tw_sec' })).toBe(true);
+    // Verify Twilio official form-encoded X-Twilio-Signature
+    const twUrl = 'https://test.ringly.local/api/webhooks/twilio';
+    const twParams = { CallSid: 'CA123', CallStatus: 'completed' };
+    const twSig = twilio.getExpectedTwilioSignature('tw_sec', twUrl, twParams);
+    expect(
+      getProviderAdapter('twilio').verifyWebhookSignature({
+        url: twUrl,
+        rawBody: new URLSearchParams(twParams).toString(),
+        params: twParams,
+        headers: {
+          'x-twilio-signature': twSig,
+          'content-type': 'application/x-www-form-urlencoded',
+        },
+        signingSecret: 'tw_sec',
+      })
+    ).toBe(true);
 
     // Verify Telnyx Ed25519
     const { publicKey, privateKey } = crypto.generateKeyPairSync('ed25519');
@@ -192,32 +264,52 @@ describe('Ringly P0 & P1 Acceptance Suite', () => {
       })
     ).toBe(true);
 
-    // Verify Plivo V3 Nonce HMAC-SHA256
+    // Verify Plivo V3 Nonce HMAC-SHA256 via official plivo.validateV3Signature (form-encoded + JSON)
+    const plUrl = 'https://test.ringly.local/api/webhooks/plivo';
     const nonce = 'nonce123';
-    const plSig = crypto.createHmac('sha256', 'pl_sec').update(`${url}.${nonce}.${rawBody}`).digest('base64');
+    const plParams = { CallStatus: 'completed', CallUUID: 'pl_1' };
+    const plBasePost = `${plUrl}?CallStatuscompletedCallUUIDpl_1.${nonce}`;
+    const plSigForm = crypto.createHmac('sha256', 'pl_sec').update(plBasePost).digest('base64');
+    expect(plivo.validateV3Signature('POST', plUrl, nonce, 'pl_sec', plSigForm, plParams)).toBe(true);
     expect(
       getProviderAdapter('plivo').verifyWebhookSignature({
-        url,
-        rawBody,
-        headers: { 'x-plivo-signature-v3': plSig, 'x-plivo-signature-v3-nonce': nonce },
+        url: plUrl,
+        rawBody: new URLSearchParams(plParams).toString(),
+        params: plParams,
+        headers: {
+          'x-plivo-signature-v3': plSigForm,
+          'x-plivo-signature-v3-nonce': nonce,
+          'content-type': 'application/x-www-form-urlencoded',
+        },
         signingSecret: 'pl_sec',
       })
     ).toBe(true);
 
-    // Verify Vonage JWT Bearer
-    const vJwt = signJwt({ iss: 'vonage' }, 'vonage_secret', 120);
+    // Verify Vonage HS256 JWT Bearer + SHA-256 payload_hash + api_key claim
+    const payloadHash = crypto.createHash('sha256').update(rawBody).digest('hex');
+    const vJwt = signJwt({ iss: 'vonage', payload_hash: payloadHash, api_key: 'vn_key_1' }, 'vonage_secret', 120);
     expect(
       getProviderAdapter('vonage').verifyWebhookSignature({
         url,
         rawBody,
         headers: { authorization: `Bearer ${vJwt}` },
         signingSecret: 'vonage_secret',
+        apiKey: 'vn_key_1',
       })
     ).toBe(true);
+    expect(
+      getProviderAdapter('vonage').verifyWebhookSignature({
+        url,
+        rawBody: '{"tampered":true}',
+        headers: { authorization: `Bearer ${vJwt}` },
+        signingSecret: 'vonage_secret',
+        apiKey: 'vn_key_1',
+      })
+    ).toBe(false);
   });
 
   it('P0 #7: expired reservation is rejected with no provider call', async () => {
-    const { store, workspace, rep1, callerIds } = await setupSandbox();
+    const { store, workspace, rep1, callerIds } = await setupWorkspace();
     const auth = await authorizeAndReserveCall(store, {
       workspaceId: workspace.id,
       userId: rep1.id,
@@ -239,7 +331,10 @@ describe('Ringly P0 & P1 Acceptance Suite', () => {
   });
 
   it('P0 #8: lost provider response keeps reservation uncertain and expiry job refuses to release it', async () => {
-    const { store, workspace, rep1, callerIds } = await setupSandbox();
+    const { store, workspace, rep1, callerIds } = await setupWorkspace();
+    await configureLiveSignalWireForTest(store, workspace.id);
+    mockLiveProviderTimeout();
+
     const auth = await authorizeAndReserveCall(store, {
       workspaceId: workspace.id,
       userId: rep1.id,
@@ -250,7 +345,6 @@ describe('Ringly P0 & P1 Acceptance Suite', () => {
       workspaceId: workspace.id,
       userId: rep1.id,
       reservationId: auth.reservation.id,
-      simulateLostProviderResponse: true,
       webhookBaseUrl: 'https://test.ringly.local',
     });
     expect(init.reservation.state).toBe('uncertain');
@@ -263,8 +357,29 @@ describe('Ringly P0 & P1 Acceptance Suite', () => {
     expect(after.state).toBe('uncertain');
   });
 
+  it('P0 #8b: unconfigured live provider fails closed with PROVIDER_CREDENTIALS_MISSING and zero HTTP calls', async () => {
+    const { store, workspace, rep1, callerIds } = await setupWorkspace();
+    const postSpy = vi.spyOn(axios, 'post');
+    const auth = await authorizeAndReserveCall(store, {
+      workspaceId: workspace.id,
+      userId: rep1.id,
+      callerIdId: callerIds[0].id,
+      destinationRaw: '+15125550114',
+    });
+    const init = await initiateCallFromReservation(store, {
+      workspaceId: workspace.id,
+      userId: rep1.id,
+      reservationId: auth.reservation.id,
+      webhookBaseUrl: 'https://test.ringly.local',
+    });
+    expect(postSpy).not.toHaveBeenCalled();
+    expect(init.call.status).toBe('failed');
+    expect(init.reservation.state).toBe('released');
+    expect(init.reservation.releaseReason).toBe('PROVIDER_CREDENTIALS_MISSING');
+  });
+
   it('P0 #9: concurrent calls cannot overshoot workspace daily spending cap', async () => {
-    const { store, workspace, rep1, rep2, callerIds } = await setupSandbox();
+    const { store, workspace, rep1, rep2, callerIds } = await setupWorkspace();
     await store.withTransaction((db) => {
       db.calls = db.calls.filter((c) => c.workspaceId !== workspace.id);
       const ws = db.workspaces.find((w) => w.id === workspace.id)!;
@@ -283,7 +398,7 @@ describe('Ringly P0 & P1 Acceptance Suite', () => {
   });
 
   it('P0 #10: blocks destination restricted by country policy or provider geo permissions', async () => {
-    const { store, workspace, rep1, callerIds } = await setupSandbox();
+    const { store, workspace, rep1, callerIds } = await setupWorkspace();
     await expect(
       authorizeAndReserveCall(store, {
         workspaceId: workspace.id,
@@ -295,7 +410,10 @@ describe('Ringly P0 & P1 Acceptance Suite', () => {
   });
 
   it('P0 #11: recording consent refusal prevents recording from starting', async () => {
-    const { store, workspace, rep1, callerIds } = await setupSandbox();
+    const { store, workspace, rep1, callerIds } = await setupWorkspace();
+    await configureLiveSignalWireForTest(store, workspace.id);
+    mockLiveSignalWireAccepted();
+
     const auth = await authorizeAndReserveCall(store, {
       workspaceId: workspace.id,
       userId: rep1.id,
@@ -315,7 +433,7 @@ describe('Ringly P0 & P1 Acceptance Suite', () => {
   });
 
   it('P0 #12: CSV import never removes or overrides active suppression entries', async () => {
-    const { store, workspace, admin } = await setupSandbox();
+    const { store, workspace, admin } = await setupWorkspace();
     const report = await importContactsRows(store, workspace.id, admin, [
       { name: 'Still Blocked', phone: '+18005550199', country: 'US' },
     ]);
@@ -327,7 +445,7 @@ describe('Ringly P0 & P1 Acceptance Suite', () => {
   });
 
   it('P1: incoming callback routes to most recent outbound rep without blocking outbound reservation', async () => {
-    const { store, workspace, rep1, callerIds } = await setupSandbox();
+    const { store, workspace, rep1, callerIds } = await setupWorkspace();
     // Place active outbound reservation on callerId[0]
     await authorizeAndReserveCall(store, {
       workspaceId: workspace.id,
@@ -346,7 +464,10 @@ describe('Ringly P0 & P1 Acceptance Suite', () => {
   });
 
   it('P1: deactivation during active call holds reservation until verified & bumps sessionVersion', async () => {
-    const { store, workspace, admin, rep1, callerIds } = await setupSandbox();
+    const { store, workspace, admin, rep1, callerIds } = await setupWorkspace();
+    await configureLiveSignalWireForTest(store, workspace.id);
+    mockLiveSignalWireAccepted();
+
     const prevSv = rep1.sessionVersion;
     const auth = await authorizeAndReserveCall(store, {
       workspaceId: workspace.id,
@@ -375,20 +496,49 @@ describe('Ringly P0 & P1 Acceptance Suite', () => {
     expect(sanitizeCsvCell('@HYPERLINK("http://evil")')).toBe('"\'@HYPERLINK(""http://evil"")"');
   });
 
-  it('Recordings: synthesizes valid 16-bit mono PCM WAV audio streams', () => {
-    const wav = synthesizeCallRecordingWav('call_test_abc', 10);
-    expect(wav.subarray(0, 4).toString('ascii')).toBe('RIFF');
-    expect(wav.subarray(8, 12).toString('ascii')).toBe('WAVE');
-    expect(wav.subarray(12, 16).toString('ascii')).toBe('fmt ');
-    expect(wav.readUInt16LE(20)).toBe(1); // PCM
-    expect(wav.readUInt16LE(22)).toBe(1); // mono
-    expect(wav.readUInt32LE(24)).toBe(8000); // 8kHz
-    expect(wav.subarray(36, 40).toString('ascii')).toBe('data');
-    expect(wav.length).toBeGreaterThan(44 + 8000 * 6 * 2);
+  it('Global Numbers: any active workspace user can select any approved caller ID', async () => {
+    const { store, workspace, rep2, callerIds } = await setupWorkspace();
+    await store.withTransaction((db) => {
+      const cid = db.callerIds.find((c) => c.id === callerIds[0].id)!;
+      cid.isSharedPool = false;
+      cid.assignedUserIds = [];
+    });
+    const auth = await authorizeAndReserveCall(store, {
+      workspaceId: workspace.id,
+      userId: rep2.id,
+      callerIdId: callerIds[0].id,
+      destinationRaw: '+15125550114',
+    });
+    expect(auth.reservation.callerIdId).toBe(callerIds[0].id);
+  });
+
+  it('Live Adapters: buildVoiceAnswerResponse generates valid XML/NCCO output', () => {
+    const twXml = getProviderAdapter('twilio').buildVoiceAnswerResponse({
+      reservationId: 'res_1',
+      callerIdE164: '+14155550100',
+      destinationE164: '+15125550114',
+      maxDurationSeconds: 600,
+      recordEnabled: true,
+      consentAnnouncementText: 'This call is recorded.',
+      webhookBaseUrl: 'https://app.example.com',
+    });
+    expect(twXml.contentType).toBe('application/xml');
+    expect(twXml.body).toContain('<Dial callerId="+14155550100"');
+
+    const vnNcco = getProviderAdapter('vonage').buildVoiceAnswerResponse({
+      reservationId: 'res_1',
+      callerIdE164: '+14155550100',
+      destinationE164: '+15125550114',
+      maxDurationSeconds: 600,
+      recordEnabled: true,
+      webhookBaseUrl: 'https://app.example.com',
+    });
+    expect(vnNcco.contentType).toBe('application/json');
+    expect(JSON.parse(vnNcco.body).some((a: { action: string }) => a.action === 'connect')).toBe(true);
   });
 
   it('Scripts: assigns independent private scripts per user with no forced sync', async () => {
-    const { store, workspace, admin, rep1, rep2 } = await setupSandbox();
+    const { store, workspace, admin, rep1, rep2 } = await setupWorkspace();
     const adminScripts = store.snapshot.scripts.filter((s) => s.workspaceId === workspace.id && s.ownerUserId === admin.id);
     const rep1Scripts = store.snapshot.scripts.filter((s) => s.workspaceId === workspace.id && s.ownerUserId === rep1.id);
     const rep2Scripts = store.snapshot.scripts.filter((s) => s.workspaceId === workspace.id && s.ownerUserId === rep2.id);
@@ -409,7 +559,10 @@ describe('Ringly P0 & P1 Acceptance Suite', () => {
   });
 
   it('Snapshots: renaming or archiving a category preserves historical call & contact snapshots', async () => {
-    const { store, workspace, rep1, callerIds } = await setupSandbox();
+    const { store, workspace, rep1, callerIds } = await setupWorkspace();
+    await configureLiveSignalWireForTest(store, workspace.id);
+    mockLiveSignalWireAccepted();
+
     const cat = store.snapshot.categories.find((c) => c.workspaceId === workspace.id)!;
     const originalCatName = cat.name;
 
@@ -448,7 +601,10 @@ describe('Ringly P0 & P1 Acceptance Suite', () => {
   });
 
   it('Recordings: saved recording segments persist independently of outcome logging', async () => {
-    const { store, workspace, rep1, callerIds } = await setupSandbox();
+    const { store, workspace, rep1, callerIds } = await setupWorkspace();
+    await configureLiveSignalWireForTest(store, workspace.id);
+    mockLiveSignalWireAccepted();
+
     const auth = await authorizeAndReserveCall(store, {
       workspaceId: workspace.id,
       userId: rep1.id,
@@ -521,7 +677,7 @@ describe('Ringly P0 & P1 Acceptance Suite', () => {
   });
 
   it('Reminders: strictly private per user and due job notifies ONLY the owner', async () => {
-    const { store, workspace, admin, rep1 } = await setupSandbox();
+    const { store, workspace, admin, rep1 } = await setupWorkspace();
     const { runDueRemindersJob } = await import('../server/modules/reminder/reminder.service.ts');
 
     const dueId = 'rem_private_test_1';
@@ -562,7 +718,7 @@ describe('Ringly P0 & P1 Acceptance Suite', () => {
   });
 
   it('Single Company: workspace exposes companyProfile defaults', async () => {
-    const { store, workspace } = await setupSandbox();
+    const { store, workspace } = await setupWorkspace();
     const ws = store.snapshot.workspaces.find((w) => w.id === workspace.id)!;
     expect(ws.companyProfile).toBeDefined();
     expect(ws.companyProfile?.name).toBe('Test Sales Org');

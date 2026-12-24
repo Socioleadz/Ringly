@@ -4,6 +4,8 @@ model WebhookEvent {
   providerId      ProviderId
   providerEventId String     @unique
   eventType       String
+  direction       String?
+  contentType     String?
   signatureValid  Boolean
   deduplicated    Boolean    @default(false)
   applied         Boolean    @default(false)

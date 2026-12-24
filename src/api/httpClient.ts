@@ -1,4 +1,6 @@
-// Centralized HTTP API client holding short-lived access JWT strictly in JS memory (never localStorage).
+import axios, { type AxiosRequestConfig, type AxiosResponse, type Method } from 'axios';
+
+// Centralized axios HTTP API client holding short-lived access JWT strictly in JS memory (never localStorage).
 let memoryAccessToken: string | null = null;
 
 export function setAccessToken(token: string | null): void {
@@ -21,7 +23,14 @@ export class ApiError extends Error {
   }
 }
 
-type ResponseInterceptor = (response: Response) => void;
+export interface ApiResponseLike {
+  status: number;
+  headers: {
+    get: (name: string) => string | null;
+  };
+}
+
+type ResponseInterceptor = (response: ApiResponseLike) => void;
 const responseInterceptors: ResponseInterceptor[] = [];
 
 export function addResponseInterceptor(fn: ResponseInterceptor): () => void {
@@ -29,6 +38,27 @@ export function addResponseInterceptor(fn: ResponseInterceptor): () => void {
   return () => {
     const idx = responseInterceptors.indexOf(fn);
     if (idx !== -1) responseInterceptors.splice(idx, 1);
+  };
+}
+
+const api = axios.create({
+  baseURL: '/api',
+  withCredentials: true,
+  timeout: 30_000,
+  validateStatus: () => true,
+});
+
+function toResponseLike(res: AxiosResponse): ApiResponseLike {
+  return {
+    status: res.status,
+    headers: {
+      get: (name: string) => {
+        const lower = name.toLowerCase();
+        const raw = res.headers?.[lower] ?? res.headers?.[name];
+        if (raw === undefined || raw === null) return null;
+        return Array.isArray(raw) ? raw.join(', ') : String(raw);
+      },
+    },
   };
 }
 
@@ -56,19 +86,34 @@ function buildHeaders(custom?: HeadersInit, hasJsonBody?: boolean): Record<strin
   return headers;
 }
 
-async function parseError(res: Response): Promise<ApiError> {
+function parseAxiosErrorResponse(res: AxiosResponse): ApiError {
   let code = 'REQUEST_FAILED';
   let message = `Request failed (${res.status})`;
   let details: unknown;
-  try {
-    const json = (await res.json()) as { error?: { code?: string; message?: string; details?: unknown } };
-    if (json.error) {
-      code = json.error.code || code;
-      message = json.error.message || message;
-      details = json.error.details;
+  const data = res.data as
+    | { error?: { code?: string; message?: string; details?: unknown } | string }
+    | string
+    | undefined;
+
+  if (data && typeof data === 'object' && 'error' in data) {
+    if (typeof data.error === 'string') {
+      message = data.error;
+    } else if (data.error && typeof data.error === 'object') {
+      code = data.error.code || code;
+      message = data.error.message || message;
+      details = data.error.details;
     }
-  } catch {
-    // ignore parse error
+  } else if (typeof data === 'string' && data.trim().length > 0) {
+    try {
+      const parsed = JSON.parse(data) as { error?: { code?: string; message?: string; details?: unknown } };
+      if (parsed.error) {
+        code = parsed.error.code || code;
+        message = parsed.error.message || message;
+        details = parsed.error.details;
+      }
+    } catch {
+      message = data;
+    }
   }
   return new ApiError(res.status, code, message, details);
 }
@@ -76,30 +121,42 @@ async function parseError(res: Response): Promise<ApiError> {
 export async function httpRequest<T>(path: string, options: RequestInit = {}): Promise<T> {
   const hasJsonBody = Boolean(options.body && typeof options.body === 'string');
   const headers = buildHeaders(options.headers, hasJsonBody);
-
-  const res = await fetch(`/api${path}`, {
-    ...options,
+  const config: AxiosRequestConfig = {
+    url: path,
+    method: ((options.method || 'GET') as Method),
     headers,
-    credentials: 'include',
-  });
+    data: options.body,
+    signal: options.signal ?? undefined,
+  };
 
+  let res: AxiosResponse;
+  try {
+    res = await api.request(config);
+  } catch (err) {
+    if (axios.isAxiosError(err)) {
+      throw new ApiError(err.response?.status || 0, err.code || 'NETWORK_ERROR', err.message || 'Network error.');
+    }
+    throw err;
+  }
+
+  const responseLike = toResponseLike(res);
   for (const interceptor of responseInterceptors) {
     try {
-      interceptor(res);
+      interceptor(responseLike);
     } catch {
       // ignore interceptor errors
     }
   }
 
-  if (!res.ok) {
-    throw await parseError(res);
+  if (res.status < 200 || res.status >= 300) {
+    throw parseAxiosErrorResponse(res);
   }
 
-  const contentType = res.headers.get('content-type') || '';
+  const contentType = responseLike.headers.get('content-type') || '';
   if (contentType.includes('text/csv')) {
-    return (await res.text()) as unknown as T;
+    return (typeof res.data === 'string' ? res.data : JSON.stringify(res.data)) as unknown as T;
   }
-  return (await res.json()) as T;
+  return res.data as T;
 }
 
 export async function uploadBinary<T>(
@@ -108,17 +165,20 @@ export async function uploadBinary<T>(
   contentType: string
 ): Promise<T> {
   const headers = buildHeaders({ 'Content-Type': contentType }, false);
-  const res = await fetch(`/api${path}`, {
-    method: 'POST',
-    headers,
-    body,
-    credentials: 'include',
-  });
-
-  if (!res.ok) {
-    throw await parseError(res);
+  let res: AxiosResponse;
+  try {
+    res = await api.post(path, body, { headers, timeout: 60_000 });
+  } catch (err) {
+    if (axios.isAxiosError(err)) {
+      throw new ApiError(err.response?.status || 0, err.code || 'NETWORK_ERROR', err.message || 'Upload failed.');
+    }
+    throw err;
   }
-  return (await res.json()) as T;
+
+  if (res.status < 200 || res.status >= 300) {
+    throw parseAxiosErrorResponse(res);
+  }
+  return res.data as T;
 }
 
 export const httpClient = {

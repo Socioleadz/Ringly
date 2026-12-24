@@ -104,10 +104,7 @@ export async function authorizeAndReserveCall(
     if (!callerId.approvedForOutbound) {
       throw createAppError(403, 'CALLER_ID_NOT_APPROVED', `Admin must approve ${callerId.phoneE164} before outbound use.`);
     }
-    const userAllowed = user.role === 'ADMIN' || callerId.isSharedPool || callerId.assignedUserIds.includes(user.id);
-    if (!userAllowed) {
-      throw createAppError(403, 'CALLER_ID_FORBIDDEN', 'You are not assigned to this caller ID.');
-    }
+    // Global phone number availability for all workspace users (no individual assignments).
 
     const providerConn = db.providerConnections.find(
       (p) => p.id === callerId.providerConnectionId && p.workspaceId === input.workspaceId
@@ -351,7 +348,6 @@ export async function initiateCallFromReservation(
     recordingRequested?: boolean;
     consentDecision?: 'granted' | 'refused' | 'pending';
     dtmfDigit?: string;
-    simulateLostProviderResponse?: boolean;
     webhookBaseUrl: string;
   }
 ): Promise<{ call: CallRecord; reservation: Reservation }> {
@@ -557,37 +553,6 @@ export async function initiateCallFromReservation(
     return { reservation, call, callerId, providerConn, creds, shouldRecordNow, policy };
   });
 
-  if (input.simulateLostProviderResponse) {
-    return store.withTransaction((db) => {
-      const res = db.reservations.find((r) => r.id === prep.reservation.id)!;
-      const call = db.calls.find((c) => c.id === prep.call.id)!;
-      const nowIso = new Date().toISOString();
-      res.state = 'uncertain';
-      res.updatedAt = nowIso;
-      call.statusHistory.push({
-        status: 'uncertain',
-        source: 'reconciliation',
-        detail: 'Provider response timed out — reservation held until verified.',
-        at: nowIso,
-      });
-      const admin = db.users.find((u) => u.workspaceId === res.workspaceId && u.role === 'ADMIN' && u.status === 'ACTIVE');
-      if (admin) {
-        persistAndEmitNotification(db, {
-          workspaceId: res.workspaceId,
-          userId: admin.id,
-          event: 'CallFailed',
-          title: 'Uncertain provider response — reservation held',
-          message: `Call to ${res.destinationE164} on ${res.providerId} lost response. Verify with provider before manual release.`,
-          severity: 'error',
-          resourceType: 'reservation',
-          resourceId: res.id,
-          adminOnly: true,
-        });
-      }
-      return { call, reservation: res };
-    });
-  }
-
   const adapter = getProviderAdapter(prep.callerId.providerId);
   const providerResult = await adapter.initiateServerControlledCall({
     reservationId: prep.reservation.id,
@@ -598,7 +563,6 @@ export async function initiateCallFromReservation(
     recordEnabled: prep.shouldRecordNow,
     consentAnnouncementText: prep.policy.announcementText,
     credentials: prep.creds,
-    mode: prep.providerConn.mode,
   });
 
   return store.withTransaction((db) => {
@@ -612,12 +576,12 @@ export async function initiateCallFromReservation(
       res.providerCallId = providerResult.providerCallId ?? null;
       res.updatedAt = nowIso;
 
-      call.status = providerResult.status === 'ringing' ? 'ringing' : 'connected';
+      call.status = providerResult.status === 'ringing' ? 'ringing' : 'initiating';
       call.providerCallId = providerResult.providerCallId ?? null;
       call.statusHistory.push({
         status: call.status,
         source: 'backend',
-        detail: providerResult.simulated ? 'WebRTC session authorized' : 'Provider confirmed call initiation',
+        detail: `Provider ${prep.callerId.providerId} confirmed live call initiation`,
         at: nowIso,
       });
       if (call.recording && providerResult.controlId) {
@@ -1098,8 +1062,26 @@ export class CallService {
     const conn = snap.providerConnections.find(
       (p) => p.id === result.reservation.providerConnectionId && p.workspaceId === workspaceId
     );
-    const browserToken = adapter.createBrowserToken(userId, workspaceId, conn?.mode === 'live' ? 'live' : 'sandbox');
-    return { ...result, browserToken };
+    let credentials: Record<string, string> | null = null;
+    if (conn?.encryptedCredentials) {
+      try {
+        credentials = JSON.parse(decryptSecret(conn.encryptedCredentials)) as Record<string, string>;
+      } catch {
+        credentials = null;
+      }
+    }
+    let browserToken: Awaited<ReturnType<typeof adapter.createBrowserToken>> | null = null;
+    let browserTokenError: string | null = null;
+    if (credentials) {
+      try {
+        browserToken = await adapter.createBrowserToken(userId, workspaceId, credentials);
+      } catch (err) {
+        browserTokenError = err instanceof Error ? err.message : 'Unable to issue WebRTC token.';
+      }
+    } else {
+      browserTokenError = `Provider ${result.reservation.providerId} credentials are not configured.`;
+    }
+    return { ...result, browserToken, browserTokenError };
   }
 
   initiate(
@@ -1113,7 +1095,6 @@ export class CallService {
       recordingRequested?: boolean;
       consentDecision?: 'granted' | 'refused' | 'pending';
       dtmfDigit?: string;
-      simulateLostProviderResponse?: boolean;
     }
   ) {
     return initiateCallFromReservation(this.store, {
@@ -1125,7 +1106,6 @@ export class CallService {
       recordingRequested: input.recordingRequested,
       consentDecision: input.consentDecision,
       dtmfDigit: input.dtmfDigit,
-      simulateLostProviderResponse: input.simulateLostProviderResponse,
       webhookBaseUrl,
     });
   }
@@ -1148,15 +1128,6 @@ export class CallService {
       throw createAppError(404, 'NOT_FOUND', 'Call not found.');
     }
     return call;
-  }
-
-  simulateIncoming(workspaceId: string, input: { from: string; toCallerIdE164: string; providerId: ProviderId }) {
-    return routeIncomingCall(this.store, {
-      workspaceId,
-      fromRaw: input.from,
-      toCallerIdE164: input.toCallerIdE164,
-      providerId: input.providerId,
-    });
   }
 
   async cancelReservation(workspaceId: string, user: User, reservationId: string) {

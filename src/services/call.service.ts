@@ -1,11 +1,23 @@
 import { httpClient } from '../api/httpClient';
-import type { CallRecord } from '../lib/types';
+import type { CallRecord, ProviderId } from '../lib/types';
+
+export interface BrowserTokenPayload {
+  token: string;
+  expiresInSeconds: number;
+  pstnDirectDialAllowed: false;
+  providerId: ProviderId;
+  identity: string;
+  spaceUrl?: string;
+  note: string;
+}
 
 export interface AuthorizeCallResponse {
-  reservation: { id: string; expiresAt: string; heldAmountUsd: number };
+  reservation: { id: string; expiresAt: string; heldAmountUsd: number; providerId: ProviderId };
   destinationE164: string;
   recentlyContactedWarning: boolean;
   recentlyContactedAt: string | null;
+  browserToken: BrowserTokenPayload | null;
+  browserTokenError: string | null;
   recordingPolicy: {
     enabled: boolean;
     method: string;
@@ -24,7 +36,6 @@ export const callService = {
     recordingRequested?: boolean;
     consentDecision?: 'granted' | 'refused' | 'pending';
     dtmfDigit?: string;
-    simulateLostProviderResponse?: boolean;
   }) => httpClient.post<{ call: CallRecord; reservation: { state: string } }>('/calls/initiate', payload),
 
   complete: (
@@ -48,7 +59,4 @@ export const callService = {
 
   manualReleaseReservation: (reservationId: string, reason: string) =>
     httpClient.post<{ reservation: unknown }>(`/admin/reservations/${reservationId}/release`, { reason }),
-
-  simulateIncoming: (payload: { from: string; toCallerIdE164: string; providerId?: string }) =>
-    httpClient.post<{ routedUserName: string; routingReason: string }>('/calls/simulate-incoming', payload),
 };

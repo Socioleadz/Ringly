@@ -14,7 +14,6 @@ export function createCallRoutes(store: RinglyStore) {
   router.post('/calls/initiate', requireAuth, asyncHandler(controller.initiate));
   router.post('/calls/:id/complete', requireAuth, asyncHandler(controller.complete));
   router.get('/calls/:id', requireAuth, asyncHandler(controller.getById));
-  router.post('/calls/simulate-incoming', requireAuth, asyncHandler(controller.simulateIncoming));
   router.post('/reservations/:id/cancel', requireAuth, asyncHandler(controller.cancelReservation));
   router.post('/admin/reservations/:id/release', requireAuth, requireAdmin, asyncHandler(controller.manualRelease));
 

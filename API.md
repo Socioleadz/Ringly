@@ -64,27 +64,33 @@ All API endpoints are mounted under `/api` on the same origin as the frontend an
 
 | Method | Endpoint | Auth | Description |
 | :--- | :--- | :--- | :--- |
-| `POST` | `/api/calls/authorize` | User | Runs compliance, suppression, calling hours, geo, spend cap, and atomic lock checks; returns reservation + browser token |
-| `POST` | `/api/calls/initiate` | User | Initiates call strictly from an active reservation (rejects tampered destination/caller ID) |
-| `POST` | `/api/calls/:id/end` | Owner / Admin | Ends call cleanly and releases locks |
+| `POST` | `/api/calls/authorize` | User | Runs compliance, suppression, calling hours, geo, spend cap, and atomic lock checks against the global caller ID pool; returns reservation + live provider `browserToken` (or `browserTokenError`) |
+| `POST` | `/api/calls/initiate` | User | Initiates a live provider call strictly from an active reservation (rejects tampered destination/caller ID; fails closed with `PROVIDER_CREDENTIALS_MISSING` when unconfigured) |
+| `POST` | `/api/calls/:id/end` | Owner / Admin | Ends active call via live provider REST API and releases locks |
 | `POST` | `/api/calls/:id/outcome` | Owner / Admin | Saves call outcome, private notes, and optional scheduled callback |
-| `POST` | `/api/calls/:id/recording/start` / `stop` | Owner / Admin | Records consent/event timeline for call recording |
+| `POST` | `/api/calls/:id/recording/start` / `stop` | Owner / Admin | Triggers live provider recording control and records consent/event timeline |
 | `POST` | `/api/calls/:id/recording/segments` | Owner / Admin | Uploads raw audio recording segment into PostgreSQL `BYTEA` (`RecordingAudioSegment`) |
-| `GET` | `/api/calls/:id/recording/access` | Owner / Admin | Mints a short-lived signed 120s playback grant URL for authorized users |
+| `GET` | `/api/calls/:id/recording/access` | Owner / Admin | Mints a short-lived signed 120s playback grant URL for authorized users (`404 RECORDING_AUDIO_UNAVAILABLE` if no real audio exists) |
 | `GET` | `/api/calls/:id/recording/stream` | Signed grant / Bearer | Streams audio bytes directly from PostgreSQL `BYTEA` (with HTTP range support) |
 | `GET` / `POST` | `/api/suppression` | User / Admin | View or add opt-out/DNC numbers |
 | `DELETE` | `/api/suppression/:id` | Admin | Remove a suppression entry with mandatory reason |
 
-## Administration & Team Management
+> Simulation endpoints (`/api/calls/simulate-incoming`, `simulateLostProviderResponse`) have been completely removed. All frontend API calls in `src/api/httpClient.ts` and backend provider REST calls use **`axios`**.
+
+## Administration, Providers & Webhooks
 
 | Method | Endpoint | Auth | Description |
 | :--- | :--- | :--- | :--- |
-| `PATCH` | `/api/admin/providers/:id` | Admin | Configure provider status, mode, spend cap, geo list, and encrypted credentials |
-| `POST` | `/api/admin/caller-ids` / `PATCH` | Admin | Register and assign caller ID numbers |
+| `PATCH` | `/api/admin/providers/:id` | Admin | Configure live provider (`enabled`, spend cap, geo list, webhook URLs, and encrypted partial-merge credentials) |
+| `POST` | `/api/admin/providers/:id/verify` | Admin | Runs live credential verification against the carrier API before marking `status = "connected"` |
+| `DELETE` | `/api/admin/providers/:id/credentials` | Admin | Clears encrypted provider credentials and disconnects the provider |
+| `POST` | `/api/admin/caller-ids` / `PATCH` | Admin | Register and manage global workspace caller ID numbers (all active users can select any approved number) |
 | `PATCH` | `/api/admin/settings` | Admin | Update workspace compliance, calling hours, rate limits, spend caps, and retention |
 | `PATCH` | `/api/admin/recording-policies/:id` | Admin | Update jurisdiction recording consent policy |
 | `POST` | `/api/admin/invitations` | Admin | Create a single-use team invitation link |
 | `PATCH` | `/api/admin/users/:id` | Admin | Update role, status, job title, or daily target (rejects editing another user's `name` or `timezone` with `403`) |
 | `POST` | `/api/admin/users/:id/deactivate` | Admin | Deactivate user, revoke all sessions, release active locks |
 | `PUT` | `/api/admin/targets` | Admin | Set company-wide or per-user daily call and meeting targets |
-| `POST` | `/api/webhooks/:provider` | Signature-verified | Inbound call & status webhooks (`signalwire`, `twilio`, `telnyx`, `plivo`, `vonage`) |
+| `POST` | `/api/webhooks/:provider` | Signature-verified | Event & status webhooks (`signalwire`, `twilio`, `telnyx`, `plivo`, `vonage`); dual JSON + `application/x-www-form-urlencoded` parsing |
+| `GET` / `POST` | `/api/webhooks/:provider/answer` | Signature-verified | Server-controlled XML/NCCO Voice Answer webhooks using strictly the active reservation |
+| `POST` | `/api/webhooks/:provider/recording` | Signature-verified | Recording status webhooks; downloads real recording media via authenticated `axios` proxy into PostgreSQL `BYTEA` |

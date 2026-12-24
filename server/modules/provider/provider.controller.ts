@@ -12,6 +12,16 @@ export class ProviderController {
     res.json({ provider });
   };
 
+  verifyProvider = async (req: AuthRequest, res: Response) => {
+    const result = await this.service.verifyProvider(req.authWorkspaceId!, req.authUser!, req.params.id);
+    res.json(result);
+  };
+
+  clearCredentials = async (req: AuthRequest, res: Response) => {
+    const provider = await this.service.clearCredentials(req.authWorkspaceId!, req.authUser!, req.params.id);
+    res.json({ provider });
+  };
+
   createCallerId = async (req: AuthRequest, res: Response) => {
     const parsed = createCallerIdSchema.parse(req.body);
     const callerId = await this.service.createCallerId(req.authWorkspaceId!, req.authUser!, parsed);

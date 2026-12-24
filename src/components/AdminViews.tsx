@@ -46,10 +46,11 @@ const COMMON_TIMEZONES = [
 
 // --- PROVIDERS, CAPABILITY REGISTRY, CALLER IDS & RESERVATIONS (Admin) ---
 export const ProvidersView: React.FC<{ data: BootstrapPayload; onRefresh: () => void }> = ({ data, onRefresh }) => {
-  const { updateProvider, createCallerId } = useProviders();
+  const { updateProvider, verifyProvider, clearCredentials, createCallerId } = useProviders();
   const { manualReleaseReservation } = useCalls();
   const [configProvider, setConfigProvider] = useState<ProviderView | null>(null);
   const [credFields, setCredFields] = useState<Record<string, string>>({});
+  const [verifyingId, setVerifyingId] = useState<string | null>(null);
   const [showAddNumber, setShowAddNumber] = useState(false);
   const [numForm, setNumForm] = useState({ providerConnectionId: data.providers[0]?.id || '', phone: '', label: '', countries: 'US,CA,GB' });
 
@@ -57,13 +58,54 @@ export const ProvidersView: React.FC<{ data: BootstrapPayload; onRefresh: () => 
     e.preventDefault();
     if (!configProvider) return;
     try {
-      await updateProvider(configProvider.id, { credentials: credFields });
-      toast.success(`${configProvider.displayName} credentials encrypted with AES-256-GCM and saved.`);
+      const res = await updateProvider(configProvider.id, { credentials: credFields });
+      if (res.provider.status === 'connected') {
+        toast.success(`${configProvider.displayName} credentials encrypted and verified live.`);
+      } else {
+        toast.error(res.provider.lastError || `${configProvider.displayName} saved, but live verification failed.`);
+      }
       setConfigProvider(null);
       setCredFields({});
       onRefresh();
     } catch (err) {
       toast.error(err instanceof Error ? err.message : 'Save failed.');
+    }
+  };
+
+  const handleVerify = async (p: ProviderView) => {
+    setVerifyingId(p.id);
+    try {
+      const res = await verifyProvider(p.id);
+      if (res.verified) {
+        toast.success(`${p.displayName} verified${res.accountLabel ? `: ${res.accountLabel}` : '.'}`);
+      } else {
+        toast.error(res.error || `${p.displayName} verification failed.`);
+      }
+      onRefresh();
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : 'Verification failed.');
+    } finally {
+      setVerifyingId(null);
+    }
+  };
+
+  const handleClearKeys = async (p: ProviderView) => {
+    try {
+      await clearCredentials(p.id);
+      toast.success(`${p.displayName} credentials removed.`);
+      onRefresh();
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : 'Failed to clear credentials.');
+    }
+  };
+
+  const copyWebhookUrl = async (path: string) => {
+    const full = `${window.location.origin}${path}`;
+    try {
+      await navigator.clipboard.writeText(full);
+      toast.success('Webhook URL copied.');
+    } catch {
+      toast.error('Could not copy webhook URL.');
     }
   };
 
@@ -121,6 +163,12 @@ export const ProvidersView: React.FC<{ data: BootstrapPayload; onRefresh: () => 
       <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-4">
         {data.providers.map((p) => {
           const cap = data.capabilities.find((c) => c.providerId === p.providerId);
+          const statusColor =
+            p.status === 'connected'
+              ? 'text-emerald-600 dark:text-emerald-400'
+              : p.status === 'error'
+              ? 'text-rose-600 dark:text-rose-400'
+              : 'text-neutral-500';
           return (
             <div key={p.id} className="border border-neutral-200 dark:border-neutral-800 rounded-xl bg-white dark:bg-[#0f0f0f] p-5 flex flex-col justify-between gap-4">
               <div>
@@ -129,27 +177,59 @@ export const ProvidersView: React.FC<{ data: BootstrapPayload; onRefresh: () => 
                   <span className="text-[11px] font-medium text-neutral-500 capitalize">{cap?.tier}</span>
                 </div>
                 <p className="mt-1 text-xs text-neutral-500 dark:text-neutral-400">
-                  Mode: <span className="capitalize font-medium text-neutral-700 dark:text-neutral-300">{p.mode}</span> ·{' '}
-                  {p.hasCredentials ? 'Keys configured' : 'Not configured'}
+                  Live · <span className={`font-medium capitalize ${statusColor}`}>{p.status}</span> ·{' '}
+                  {p.hasCredentials ? `${p.credentialFieldsConfigured.length} field(s) stored` : 'Not configured'}
                 </p>
-                <p className="mt-2 text-xs text-neutral-600 dark:text-neutral-400 font-mono truncate">
-                  {p.webhookUrlPath}
-                </p>
+                {p.lastError && (
+                  <p className="mt-2 text-[11px] text-rose-600 dark:text-rose-400 leading-snug">{p.lastError}</p>
+                )}
+                <div className="mt-2 space-y-1 text-[11px] text-neutral-600 dark:text-neutral-400 font-mono">
+                  <button type="button" onClick={() => copyWebhookUrl(p.webhookUrlPath)} className="flex items-center gap-1 hover:text-emerald-500 cursor-pointer truncate max-w-full">
+                    <Copy className="w-3 h-3 shrink-0" /> Event: {p.webhookUrlPath}
+                  </button>
+                  <button type="button" onClick={() => copyWebhookUrl(p.answerUrlPath || `${p.webhookUrlPath}/answer`)} className="flex items-center gap-1 hover:text-emerald-500 cursor-pointer truncate max-w-full">
+                    <Copy className="w-3 h-3 shrink-0" /> Answer: {p.answerUrlPath || `${p.webhookUrlPath}/answer`}
+                  </button>
+                  <button type="button" onClick={() => copyWebhookUrl(`${p.webhookUrlPath}/recording`)} className="flex items-center gap-1 hover:text-emerald-500 cursor-pointer truncate max-w-full">
+                    <Copy className="w-3 h-3 shrink-0" /> Rec: {`${p.webhookUrlPath}/recording`}
+                  </button>
+                </div>
               </div>
-              <div className="flex items-center justify-between pt-3 border-t border-neutral-100 dark:border-neutral-800">
+              <div className="flex items-center justify-between gap-2 pt-3 border-t border-neutral-100 dark:border-neutral-800 flex-wrap">
                 <span className="text-xs text-neutral-500 font-mono">
                   Geo: {p.geoPermissionsConfigured.join(', ')}
                 </span>
-                <button
-                  type="button"
-                  onClick={() => {
-                    setConfigProvider(p);
-                    setCredFields({});
-                  }}
-                  className="text-xs font-medium text-emerald-600 dark:text-emerald-400 hover:underline cursor-pointer"
-                >
-                  Configure keys
-                </button>
+                <div className="flex items-center gap-3">
+                  {p.hasCredentials && (
+                    <>
+                      <button
+                        type="button"
+                        disabled={verifyingId === p.id}
+                        onClick={() => handleVerify(p)}
+                        className="text-xs font-medium text-neutral-700 dark:text-neutral-300 hover:underline cursor-pointer disabled:opacity-50"
+                      >
+                        {verifyingId === p.id ? 'Verifying…' : 'Verify'}
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => handleClearKeys(p)}
+                        className="text-xs font-medium text-rose-600 dark:text-rose-400 hover:underline cursor-pointer"
+                      >
+                        Clear
+                      </button>
+                    </>
+                  )}
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setConfigProvider(p);
+                      setCredFields({});
+                    }}
+                    className="text-xs font-medium text-emerald-600 dark:text-emerald-400 hover:underline cursor-pointer"
+                  >
+                    Configure keys
+                  </button>
+                </div>
               </div>
             </div>
           );
@@ -257,7 +337,7 @@ export const ProvidersView: React.FC<{ data: BootstrapPayload; onRefresh: () => 
                     </span>
                   </td>
                   <td className="px-4 py-3 font-mono">{c.permittedCountries.join(', ')}</td>
-                  <td className="px-4 py-3">{c.isSharedPool ? 'Shared pool' : `${c.assignedUserIds.length} assigned`}</td>
+                  <td className="px-4 py-3">Global workspace pool</td>
                 </tr>
               ))}
             </tbody>
@@ -267,28 +347,47 @@ export const ProvidersView: React.FC<{ data: BootstrapPayload; onRefresh: () => 
 
       {configProvider && (
         <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/75 backdrop-blur-xs p-4" onClick={() => setConfigProvider(null)}>
-          <form onSubmit={saveProviderCreds} onClick={(e) => e.stopPropagation()} className="w-full max-w-md rounded-2xl border border-neutral-200 dark:border-neutral-800 bg-white dark:bg-[#0f0f0f] shadow-2xl p-6 space-y-4">
+          <form onSubmit={saveProviderCreds} onClick={(e) => e.stopPropagation()} className="w-full max-w-lg max-h-[90vh] overflow-y-auto rounded-2xl border border-neutral-200 dark:border-neutral-800 bg-white dark:bg-[#0f0f0f] shadow-2xl p-6 space-y-4">
             <h2 className="text-base font-semibold text-neutral-900 dark:text-white">
               Configure {configProvider.displayName}
             </h2>
             <p className="text-xs text-neutral-500">
-              Credentials are encrypted server-side using AES-256-GCM and never returned to the browser.
+              Credentials are encrypted server-side using AES-256-GCM and verified against {configProvider.displayName} before activation. Leave a field blank to keep its existing stored value.
             </p>
-            {['apiKey', 'apiToken', 'signingSecret'].map((k) => (
-              <div key={k}>
-                <label className="block text-xs font-medium text-neutral-700 dark:text-neutral-300 mb-1">{k}</label>
-                <input
-                  type="password"
-                  placeholder="Enter secret value"
-                  value={credFields[k] || ''}
-                  onChange={(e) => setCredFields({ ...credFields, [k]: e.target.value })}
-                  className="w-full rounded-lg border border-neutral-200 dark:border-neutral-700 bg-white dark:bg-[#080808] px-3 py-2 text-sm font-mono"
-                />
-              </div>
-            ))}
-            <div className="flex justify-end gap-2">
+            {(configProvider.requiredCredentialFields || []).map((field) => {
+              const configured = configProvider.credentialFieldsConfigured.includes(field.key);
+              return (
+                <div key={field.key}>
+                  <label className="flex items-center justify-between text-xs font-medium text-neutral-700 dark:text-neutral-300 mb-1">
+                    <span>
+                      {field.label}
+                      {field.required ? ' *' : ''}
+                    </span>
+                    {configured && <span className="text-[11px] text-emerald-600 dark:text-emerald-400">Saved</span>}
+                  </label>
+                  {field.multiline ? (
+                    <textarea
+                      rows={5}
+                      placeholder={field.placeholder}
+                      value={credFields[field.key] || ''}
+                      onChange={(e) => setCredFields({ ...credFields, [field.key]: e.target.value })}
+                      className="w-full rounded-lg border border-neutral-200 dark:border-neutral-700 bg-white dark:bg-[#080808] px-3 py-2 text-xs font-mono"
+                    />
+                  ) : (
+                    <input
+                      type={field.secret ? 'password' : 'text'}
+                      placeholder={field.placeholder}
+                      value={credFields[field.key] || ''}
+                      onChange={(e) => setCredFields({ ...credFields, [field.key]: e.target.value })}
+                      className="w-full rounded-lg border border-neutral-200 dark:border-neutral-700 bg-white dark:bg-[#080808] px-3 py-2 text-sm font-mono"
+                    />
+                  )}
+                </div>
+              );
+            })}
+            <div className="flex justify-end gap-2 pt-2">
               <button type="button" onClick={() => setConfigProvider(null)} className="px-3 py-2 text-xs text-neutral-500 cursor-pointer">Cancel</button>
-              <button type="submit" className="rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white px-4 py-2 text-xs font-medium cursor-pointer">Encrypt & Save</button>
+              <button type="submit" className="rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white px-4 py-2 text-xs font-medium cursor-pointer">Encrypt, Save & Verify</button>
             </div>
           </form>
         </div>

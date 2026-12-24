@@ -51,11 +51,6 @@ export function useCalls() {
     []
   );
 
-  const simulateIncoming = useCallback(
-    (payload: Parameters<typeof callService.simulateIncoming>[0]) => callService.simulateIncoming(payload),
-    []
-  );
-
   const controlRecording = useCallback(
     (callId: string, payload: Parameters<typeof recordingService.control>[1]) =>
       recordingService.control(callId, payload),
@@ -80,7 +75,6 @@ export function useCalls() {
     completeCall,
     cancelReservation,
     manualReleaseReservation,
-    simulateIncoming,
     controlRecording,
     uploadRecordingSegment,
     requestRecordingAccess,

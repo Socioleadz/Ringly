@@ -333,19 +333,32 @@ export interface NotificationRecord {
   createdAt: string;
 }
 
+export interface ProviderCredentialField {
+  key: string;
+  label: string;
+  secret: boolean;
+  placeholder: string;
+  multiline?: boolean;
+  required?: boolean;
+}
+
 export interface ProviderView {
   id: string;
   providerId: ProviderId;
   displayName: string;
-  mode: 'sandbox' | 'live';
+  mode: 'live';
   enabled: boolean;
   status: 'connected' | 'unconfigured' | 'error';
   hasCredentials: boolean;
   credentialFieldsConfigured: string[];
+  requiredCredentialFields?: ProviderCredentialField[];
   webhookUrlPath: string;
+  answerUrlPath?: string | null;
+  voiceCapabilitiesJson?: Record<string, boolean | string | string[]> | null;
   providerSpendCapUsd: number | null;
   geoPermissionsConfigured: string[];
   lastVerifiedAt: string | null;
+  lastError?: string | null;
 }
 
 export interface CapabilityEntry {

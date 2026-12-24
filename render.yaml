@@ -28,6 +28,14 @@ services:
         sync: false
       - key: SIGNALWIRE_WEBHOOK_SECRET
         sync: false
+      - key: SIGNALWIRE_SPACE_URL
+        sync: false
+
+      - key: SIGNALWIRE_PROJECT_ID
+        sync: false
+
+      - key: SIGNALWIRE_API_TOKEN
+        sync: false
       - key: TWILIO_WEBHOOK_SECRET
         sync: false
       - key: TELNYX_PUBLIC_KEY

@@ -6,8 +6,15 @@ import {
   completeCallSchema,
   initiateCallSchema,
   manualReleaseReservationSchema,
-  simulateIncomingSchema,
 } from './call.validation.ts';
+
+function resolveWebhookBaseUrl(req: AuthRequest): string {
+  const configured = process.env.APP_URL?.trim().replace(/\/+$/, '');
+  if (configured && /^https?:\/\//i.test(configured)) {
+    return configured;
+  }
+  return `${req.protocol}://${req.get('host')}`;
+}
 
 export class CallController {
   constructor(private readonly service: CallService) {}
@@ -20,7 +27,7 @@ export class CallController {
 
   initiate = async (req: AuthRequest, res: Response) => {
     const parsed = initiateCallSchema.parse(req.body);
-    const webhookBaseUrl = `${req.protocol}://${req.get('host')}`;
+    const webhookBaseUrl = resolveWebhookBaseUrl(req);
     const result = await this.service.initiate(req.authWorkspaceId!, req.authUser!.id, webhookBaseUrl, parsed);
     res.json(result);
   };
@@ -34,11 +41,6 @@ export class CallController {
   getById = async (req: AuthRequest, res: Response) => {
     const call = await this.service.getById(req.authWorkspaceId!, req.authUser!, req.params.id);
     res.json({ call });
-  };
-
-  simulateIncoming = async (req: AuthRequest, res: Response) => {
-    const parsed = simulateIncomingSchema.parse(req.body);
-    res.json(await this.service.simulateIncoming(req.authWorkspaceId!, parsed));
   };
 
   cancelReservation = async (req: AuthRequest, res: Response) => {

@@ -18,3 +18,4 @@ Thumbs.db
 
 # Exclude public assets
 /public/assets/
+dist/

@@ -4,8 +4,7 @@ import type { CallRecord, RecordingSegment, User } from '../../database/types.ts
 import { getProviderAdapter } from '../../providers/adapters.ts';
 import { createAppError } from '../../utils/appError.ts';
 import { appendAudit } from '../../utils/audit.ts';
-import { synthesizeCallRecordingWav } from '../../utils/audio.ts';
-import { getJwtSecret, signJwt, verifyJwt } from '../../utils/crypto.ts';
+import { decryptSecret, getJwtSecret, signJwt, verifyJwt } from '../../utils/crypto.ts';
 import { logger } from '../../utils/logger.ts';
 import { mimeToExt, sanitizeSegmentToken } from '../../utils/paths.ts';
 
@@ -24,7 +23,15 @@ export async function controlCallRecording(
       throw createAppError(404, 'CALL_NOT_FOUND', 'Call not found.');
     }
     const conn = db.providerConnections.find((p) => p.id === call.providerConnectionId);
-    return { call, mode: conn?.mode ?? 'sandbox' };
+    let credentials: Record<string, string> | null = null;
+    if (conn?.encryptedCredentials) {
+      try {
+        credentials = JSON.parse(decryptSecret(conn.encryptedCredentials)) as Record<string, string>;
+      } catch {
+        credentials = null;
+      }
+    }
+    return { call, credentials };
   });
 
   if (action === 'consent_refuse') {
@@ -86,7 +93,7 @@ export async function controlCallRecording(
     pre.call.providerCallId || pre.call.id,
     pre.call.recording?.controlId ?? null,
     action,
-    pre.mode
+    pre.credentials
   );
 
   if (!result.confirmed) {
@@ -356,9 +363,89 @@ export class RecordingService {
       contentType = storedSegment.mimeType || targetSeg.mimeType || 'audio/webm';
       ext = mimeToExt(contentType);
     } else {
-      buffer = synthesizeCallRecordingWav(call.id, call.recording.durationSeconds || call.durationSeconds || 12);
+      throw createAppError(
+        404,
+        'RECORDING_AUDIO_UNAVAILABLE',
+        'No real recording audio has been captured or delivered by the telephony provider for this call.'
+      );
     }
 
     return { buffer, contentType, ext, safeFileLabel: sanitizeSegmentToken(call.id) };
   }
+}
+
+export async function ingestProviderRecordingMedia(
+  store: RinglyStore,
+  input: {
+    workspaceId: string;
+    callId: string;
+    providerId: CallRecord['providerId'];
+    mediaUrl: string;
+    recordingId?: string;
+    durationSeconds?: number;
+    credentials: Record<string, string> | null;
+  }
+): Promise<boolean> {
+  const adapter = getProviderAdapter(input.providerId);
+  const { buffer, mimeType } = await adapter.fetchRecordingMedia(input.mediaUrl, input.credentials);
+  if (!buffer || buffer.length < 16) return false;
+
+  const ext = mimeToExt(mimeType);
+  const filename = `prov_${sanitizeSegmentToken(input.recordingId || crypto.randomUUID().slice(0, 8))}.${ext}`;
+  await store.saveRecordingAudioSegment({
+    workspaceId: input.workspaceId,
+    callId: input.callId,
+    filename,
+    mimeType,
+    data: buffer,
+  });
+
+  await store.withTransaction((db) => {
+    const call = db.calls.find((c) => c.id === input.callId && c.workspaceId === input.workspaceId);
+    if (!call) return;
+    const nowIso = new Date().toISOString();
+    if (!call.recording) {
+      call.recording = {
+        id: `rec_${crypto.randomUUID().slice(0, 8)}`,
+        providerRecordingId: input.recordingId ?? null,
+        controlId: input.recordingId ?? null,
+        status: 'completed',
+        durationSeconds: input.durationSeconds ?? call.durationSeconds,
+        format: ext === 'wav' ? 'wav' : ext === 'mp3' ? 'mp3' : 'webm',
+        channels: 'dual',
+        hasRealAudio: true,
+        startedAt: call.answeredAt || call.startedAt,
+        segments: [],
+        events: [],
+        retentionExpiresAt: new Date(Date.now() + 90 * 86400_000).toISOString(),
+        createdAt: nowIso,
+        stoppedConfirmedAt: nowIso,
+        deletedAt: null,
+      };
+    }
+    const segs = call.recording.segments || [];
+    if (!segs.some((s) => s.filename === filename)) {
+      segs.push({
+        id: `seg_${crypto.randomUUID().slice(0, 8)}`,
+        index: segs.length,
+        filename,
+        mimeType,
+        sizeBytes: buffer.length,
+        durationSeconds: input.durationSeconds ?? call.durationSeconds,
+        startedAt: call.answeredAt || call.startedAt,
+        endedAt: nowIso,
+      });
+    }
+    call.recording.segments = segs;
+    call.recording.providerRecordingId = input.recordingId ?? call.recording.providerRecordingId;
+    call.recording.hasRealAudio = true;
+    call.recording.status = 'completed';
+    call.recording.stoppedConfirmedAt = nowIso;
+    call.recording.format = ext === 'wav' ? 'wav' : ext === 'mp3' ? 'mp3' : 'webm';
+    call.recording.durationSeconds = input.durationSeconds ?? call.recording.durationSeconds;
+    call.recording.events = call.recording.events || [];
+    call.recording.events.push({ type: 'stop', at: nowIso, detail: 'Live provider recording archived to PostgreSQL' });
+    call.updatedAt = nowIso;
+  });
+  return true;
 }

@@ -259,12 +259,14 @@ export interface ProviderConnection {
   workspaceId: string;
   providerId: ProviderId;
   displayName: string;
-  mode: 'sandbox' | 'live';
+  mode: 'live';
   enabled: boolean;
   status: 'connected' | 'unconfigured' | 'error';
   encryptedCredentials: string | null;
   credentialFieldsConfigured: string[];
   webhookUrlPath: string;
+  answerUrlPath?: string | null;
+  voiceCapabilitiesJson?: Record<string, boolean | string | string[]> | null;
   providerSpendCapUsd: number | null;
   geoPermissionsConfigured: string[];
   lastVerifiedAt: string | null;
@@ -305,6 +307,9 @@ export interface CallerIdNumber {
   label: string;
   country: string; // ISO-2
   numberType: 'local' | 'toll_free' | 'mobile' | 'national';
+  providerNumberSid?: string | null;
+  webhookConfigured?: boolean;
+  voiceCapabilitiesJson?: Record<string, boolean | string | string[]> | null;
   inboundCapable: boolean;
   outboundCapable: boolean;
   approvedForOutbound: boolean;
@@ -499,6 +504,8 @@ export interface WebhookEventLog {
   providerId: ProviderId;
   providerEventId: string;
   eventType: string;
+  direction?: string | null;
+  contentType?: string | null;
   signatureValid: boolean;
   deduplicated: boolean;
   applied: boolean;

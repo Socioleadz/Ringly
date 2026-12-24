@@ -153,6 +153,67 @@ export function verifyJwt<T extends Record<string, unknown>>(
   }
 }
 
+// --- RS256 JWT (Vonage Voice API & Client SDK) ---
+export function normalizePemKey(rawKey: string): string {
+  const trimmed = rawKey.trim().replace(/\\n/g, '\n');
+  return trimmed.includes('\n') ? trimmed : trimmed;
+}
+
+export function signJwtRs256(
+  payload: Record<string, unknown>,
+  privateKeyPem: string,
+  expiresInSeconds = 3600
+): string {
+  const header = b64url(JSON.stringify({ alg: 'RS256', typ: 'JWT' }));
+  const now = Math.floor(Date.now() / 1000);
+  const body = b64url(
+    JSON.stringify({
+      ...payload,
+      jti: typeof payload.jti === 'string' ? payload.jti : crypto.randomUUID(),
+      iat: now,
+      exp: now + expiresInSeconds,
+    })
+  );
+  const signingInput = `${header}.${body}`;
+  const sig = crypto
+    .sign('RSA-SHA256', Buffer.from(signingInput, 'utf8'), normalizePemKey(privateKeyPem))
+    .toString('base64url');
+  return `${signingInput}.${sig}`;
+}
+
+export function verifyJwtRs256<T extends Record<string, unknown>>(
+  token: string,
+  publicKeyPem: string
+): T | null {
+  const parts = token.split('.');
+  if (parts.length !== 3) return null;
+  const [header, body, sig] = parts;
+  try {
+    const ok = crypto.verify(
+      'RSA-SHA256',
+      Buffer.from(`${header}.${body}`, 'utf8'),
+      normalizePemKey(publicKeyPem),
+      Buffer.from(sig, 'base64url')
+    );
+    if (!ok) return null;
+    const decoded = JSON.parse(Buffer.from(body, 'base64url').toString('utf8')) as T & {
+      exp?: number;
+    };
+    if (typeof decoded.exp !== 'number' || decoded.exp < Math.floor(Date.now() / 1000)) {
+      return null;
+    }
+    return decoded;
+  } catch {
+    return null;
+  }
+}
+
+export function verifySha256PayloadHash(rawBody: string, expectedHex: string): boolean {
+  if (!expectedHex) return false;
+  const actualHex = crypto.createHash('sha256').update(rawBody, 'utf8').digest('hex');
+  return constantTimeEqual(actualHex.toLowerCase(), expectedHex.toLowerCase());
+}
+
 // --- RFC 6238 TOTP MFA (Pure Node crypto, base32 secret) ---
 const BASE32_ALPHABET = 'ABCDEFGHIJKLMNOPQRSTUVWXYZ234567';
 

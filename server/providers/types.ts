@@ -1,5 +1,14 @@
 import { CapabilityRegistryEntry, ProviderId } from '../database/types.ts';
 
+export interface ProviderCredentialField {
+  key: string;
+  label: string;
+  secret: boolean;
+  placeholder: string;
+  multiline?: boolean;
+  required?: boolean;
+}
+
 export interface ProviderInitiateRequest {
   reservationId: string;
   callerIdE164: string;
@@ -9,7 +18,6 @@ export interface ProviderInitiateRequest {
   recordEnabled: boolean;
   consentAnnouncementText?: string;
   credentials: Record<string, string> | null;
-  mode: 'sandbox' | 'live';
 }
 
 export interface ProviderInitiateResult {
@@ -19,15 +27,16 @@ export interface ProviderInitiateResult {
   controlId?: string;
   errorCode?: string;
   errorMessage?: string;
-  simulated?: boolean;
 }
 
 export interface ProviderWebhookVerifyInput {
   url: string;
   rawBody: string;
+  params?: Record<string, string>;
   headers: Record<string, string | undefined>;
   signingSecret: string;
   publicKeyBase64?: string;
+  apiKey?: string;
 }
 
 export interface ProviderWebhookParseResult {
@@ -36,10 +45,15 @@ export interface ProviderWebhookParseResult {
   eventType: string;
   reservationId?: string;
   providerCallId?: string;
+  fromE164?: string;
+  toE164?: string;
   callStatus?: 'initiating' | 'ringing' | 'connected' | 'completed' | 'failed' | 'missed' | 'voicemail';
   durationSeconds?: number;
   actualCostUsd?: number;
   recordingId?: string;
+  recordingUrl?: string;
+  recordingMimeType?: string;
+  recordingDurationSeconds?: number;
   recordingStatus?: 'recording' | 'paused' | 'stopped' | 'completed';
   errorReason?: string;
 }
@@ -56,25 +70,83 @@ export interface ProviderCallStatusResult {
   actualCostUsd?: number;
 }
 
+export interface ProviderVerifyResult {
+  verified: boolean;
+  accountLabel?: string;
+  capabilitiesDetected?: Record<string, boolean | string | string[]>;
+  error?: string;
+}
+
+export interface ProviderBrowserTokenResult {
+  token: string;
+  expiresInSeconds: number;
+  pstnDirectDialAllowed: false;
+  providerId: ProviderId;
+  identity: string;
+  spaceUrl?: string;
+  note: string;
+}
+
+export interface ProviderAnswerInput {
+  reservationId?: string;
+  callerIdE164?: string;
+  destinationE164?: string;
+  maxDurationSeconds?: number;
+  recordEnabled: boolean;
+  consentAnnouncementText?: string;
+  webhookBaseUrl: string;
+  inboundGreetingText?: string;
+}
+
+export interface ProviderAnswerResponse {
+  status: number;
+  contentType: 'application/xml' | 'application/json';
+  body: string;
+}
+
+export interface ProviderSmsResult {
+  accepted: boolean;
+  messageId?: string;
+  error?: string;
+}
+
 export interface TelephonyProviderAdapter {
   readonly id: ProviderId;
   readonly capability: CapabilityRegistryEntry;
-  readonly requiredCredentialFields: { key: string; label: string; secret: boolean; placeholder: string }[];
+  readonly requiredCredentialFields: ProviderCredentialField[];
   verifyWebhookSignature(input: ProviderWebhookVerifyInput): boolean;
-  parseWebhookPayload(payload: Record<string, unknown>, headers: Record<string, string | undefined>): ProviderWebhookParseResult;
-  createBrowserToken(userId: string, workspaceId: string, mode: 'sandbox' | 'live'): {
-    token: string;
-    expiresInSeconds: number;
-    pstnDirectDialAllowed: false;
-    note: string;
-  };
+  parseWebhookPayload(
+    payload: Record<string, unknown>,
+    headers: Record<string, string | undefined>
+  ): ProviderWebhookParseResult;
+  verifyCredentials(credentials: Record<string, string>): Promise<ProviderVerifyResult>;
+  createBrowserToken(
+    userId: string,
+    workspaceId: string,
+    credentials: Record<string, string> | null
+  ): Promise<ProviderBrowserTokenResult>;
   initiateServerControlledCall(req: ProviderInitiateRequest): Promise<ProviderInitiateResult>;
-  terminateCall(providerCallId: string, mode: 'sandbox' | 'live'): Promise<{ confirmed: boolean; detail: string }>;
+  terminateCall(
+    providerCallId: string,
+    credentials: Record<string, string> | null
+  ): Promise<{ confirmed: boolean; detail: string }>;
   controlRecording(
     providerCallId: string,
     controlId: string | null,
     action: 'start' | 'pause' | 'resume' | 'stop',
-    mode: 'sandbox' | 'live'
+    credentials: Record<string, string> | null
   ): Promise<ProviderRecordingActionResult>;
-  fetchCallStatus(providerCallId: string, mode: 'sandbox' | 'live'): Promise<ProviderCallStatusResult>;
+  fetchCallStatus(
+    providerCallId: string,
+    credentials: Record<string, string> | null
+  ): Promise<ProviderCallStatusResult>;
+  buildVoiceAnswerResponse(input: ProviderAnswerInput): ProviderAnswerResponse;
+  fetchRecordingMedia(
+    mediaUrl: string,
+    credentials: Record<string, string> | null
+  ): Promise<{ buffer: Buffer; mimeType: string }>;
+  sendSms(
+    input: { from: string; to: string; body: string },
+    credentials: Record<string, string> | null
+  ): Promise<ProviderSmsResult>;
 }

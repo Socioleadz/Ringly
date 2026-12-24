@@ -3,12 +3,14 @@ model ProviderConnection {
   workspaceId              String
   providerId               ProviderId
   displayName              String
-  mode                     String     @default("sandbox")
-  enabled                  Boolean    @default(true)
-  status                   String     @default("unconfigured")
+  mode                       String     @default("live")
+  enabled                    Boolean    @default(true)
+  status                     String     @default("unconfigured")
   encryptedCredentials       String?
   credentialFieldsConfigured String[]   @default([])
   webhookUrlPath             String
+  answerUrlPath              String?
+  voiceCapabilitiesJson      Json?
   providerSpendCapUsd        Decimal?   @db.Decimal(12, 4)
   geoPermissionsConfigured   String[]   @default([])
   lastVerifiedAt             DateTime?
@@ -31,13 +33,16 @@ model CallerIdNumber {
   label                      String
   country                    String
   numberType                 String     @default("local")
+  providerNumberSid          String?
+  webhookConfigured          Boolean    @default(false)
+  voiceCapabilitiesJson      Json?
   inboundCapable             Boolean    @default(true)
   outboundCapable            Boolean    @default(true)
   approvedForOutbound        Boolean    @default(false)
   approvedByUserId           String?
   approvedAt                 DateTime?
   status                     String     @default("pending_approval")
-  isSharedPool               Boolean    @default(false)
+  isSharedPool               Boolean    @default(true)
   assignedUserIds            String[]   @default([])
   permittedCountries         String[]   @default([])
   providerPermittedCountries String[]   @default([])

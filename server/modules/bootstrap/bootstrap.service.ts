@@ -1,7 +1,7 @@
 import { getEmailMode } from '../../config/env.ts';
 import { getWorkspaceCompanyProfile, RinglyStore, toSafeUser } from '../../database/index.ts';
 import type { User } from '../../database/types.ts';
-import { CAPABILITY_REGISTRY } from '../../providers/adapters.ts';
+import { CAPABILITY_REGISTRY, getProviderAdapter } from '../../providers/adapters.ts';
 import { VERIFIED_RATE_TABLE } from '../../utils/phone.ts';
 import { UNRELEASED_RESERVATION_STATES } from '../call/call.constants.ts';
 
@@ -17,8 +17,9 @@ export class BootstrapService {
       (r) => r.workspaceId === workspaceId && UNRELEASED_RESERVATION_STATES.has(r.state)
     );
 
+    // Global phone number availability for all workspace users (no individual assignments).
     const callerIds = db.callerIds
-      .filter((c) => c.workspaceId === workspaceId && (isAdmin || c.isSharedPool || c.assignedUserIds.includes(user.id)))
+      .filter((c) => c.workspaceId === workspaceId)
       .map((c) => {
         const activeRes = activeReservations.find((r) => r.callerIdId === c.id);
         const ownerUser = activeRes ? db.users.find((u) => u.id === activeRes.userId) : undefined;
@@ -64,10 +65,16 @@ export class BootstrapService {
     const providers = isAdmin
       ? db.providerConnections
           .filter((p) => p.workspaceId === workspaceId)
-          .map(({ encryptedCredentials, ...safe }) => ({
-            ...safe,
-            hasCredentials: Boolean(encryptedCredentials),
-          }))
+          .map(({ encryptedCredentials, ...safe }) => {
+            const adapter = getProviderAdapter(safe.providerId);
+            return {
+              ...safe,
+              mode: 'live' as const,
+              answerUrlPath: safe.answerUrlPath || `${safe.webhookUrlPath}/answer`,
+              hasCredentials: Boolean(encryptedCredentials),
+              requiredCredentialFields: adapter.requiredCredentialFields,
+            };
+          })
       : [];
 
     const recordingPolicies = db.recordingPolicies.filter((p) => p.workspaceId === workspaceId);

@@ -13,7 +13,6 @@ export const initiateCallSchema = z.object({
   recordingRequested: z.boolean().optional().default(true),
   consentDecision: z.enum(['granted', 'refused', 'pending']).optional(),
   dtmfDigit: z.string().max(2).optional(),
-  simulateLostProviderResponse: z.boolean().optional(),
 });
 
 export const completeCallSchema = z.object({
@@ -32,12 +31,6 @@ export const completeCallSchema = z.object({
   privateNotes: z.string().max(4000).optional(),
   durationSeconds: z.number().int().min(0).max(86400).optional(),
   callbackDueAt: z.string().optional(),
-});
-
-export const simulateIncomingSchema = z.object({
-  from: z.string().min(4),
-  toCallerIdE164: z.string().min(4),
-  providerId: z.enum(['signalwire', 'twilio', 'telnyx', 'plivo', 'vonage']).default('signalwire'),
 });
 
 export const manualReleaseReservationSchema = z.object({
