@@ -1,4 +1,3 @@
-
 name: Ringly CI
 
 on:
@@ -24,6 +23,9 @@ jobs:
       # Generate Prisma Client before TypeScript checks
       - name: Generate Prisma Client
         run: npx prisma generate --config prisma.config.ts
+        env:
+          DATABASE_URL: postgresql://placeholder:placeholder@localhost:5432/placeholder
+          DIRECT_URL: postgresql://placeholder:placeholder@localhost:5432/placeholder
 
       - run: npm run lint
       - run: npm test
