@@ -83,6 +83,7 @@ export interface AuthorizeCallInput {
   contactId?: string | null;
   now?: Date;
   reservationTtlSeconds?: number;
+  deferBroadcast?: boolean;
 }
 
 export interface AuthorizeCallResult {
@@ -105,7 +106,7 @@ export interface AuthorizeCallResult {
 async function authorizeAndReserveWithCredentials(
   store: RinglyStore,
   input: AuthorizeCallInput
-): Promise<{ result: AuthorizeCallResult; encryptedCredentials: string | null }> {
+): Promise<{ result: AuthorizeCallResult; encryptedCredentials: string | null; userName: string }> {
   const now = input.now ?? new Date();
   const nowMs = now.getTime();
 
@@ -448,18 +449,20 @@ async function authorizeAndReserveWithCredentials(
           announcementText: '',
         };
 
-    broadcastDomainEvent({
-      event: 'CallerIDReserved',
-      workspaceId: workspace.id,
-      publicToWorkspace: true,
-      payload: {
-        reservationId: reservation.id,
-        callerIdId: callerId.id,
-        state: 'reserved',
-        reservedByName: user.name,
-        expiresAt: reservation.expiresAt,
-      },
-    });
+    if (!input.deferBroadcast) {
+      broadcastDomainEvent({
+        event: 'CallerIDReserved',
+        workspaceId: workspace.id,
+        publicToWorkspace: true,
+        payload: {
+          reservationId: reservation.id,
+          callerIdId: callerId.id,
+          state: 'reserved',
+          reservedByName: user.name,
+          expiresAt: reservation.expiresAt,
+        },
+      });
+    }
 
     return {
       result: {
@@ -479,6 +482,7 @@ async function authorizeAndReserveWithCredentials(
         },
       },
       encryptedCredentials: providerConn.encryptedCredentials ?? null,
+      userName: user.name,
     };
   });
 }
@@ -1432,13 +1436,14 @@ export class CallService {
     userId: string,
     input: { callerIdId: string; destination: string; contactId?: string | null }
   ) {
-    const { result, encryptedCredentials } = await authorizeAndReserveWithCredentials(this.store, {
+    const { result, encryptedCredentials, userName } = await authorizeAndReserveWithCredentials(this.store, {
       workspaceId,
       userId,
       callerIdId: input.callerIdId,
       destinationRaw: input.destination,
       contactId: input.contactId,
       reservationTtlSeconds: 60,
+      deferBroadcast: true,
     });
     const adapter = getProviderAdapter(result.reservation.providerId);
     let credentials: Record<string, string> | null = null;
@@ -1460,7 +1465,39 @@ export class CallService {
     } else {
       browserTokenError = `Provider ${result.reservation.providerId} credentials are not configured.`;
     }
-    return { ...result, browserToken, browserTokenError };
+
+    if (browserTokenError) {
+      const releasedAt = new Date();
+      const updated = await this.store.prisma.reservation.update({
+        where: { id: result.reservation.id },
+        data: {
+          state: 'released',
+          releasedAt,
+          releaseReason: 'BROWSER_TOKEN_ERROR',
+          updatedAt: releasedAt,
+        },
+      });
+      return {
+        ...result,
+        reservation: mapReservationRow(updated),
+        browserToken: null,
+        browserTokenError,
+      };
+    }
+
+    broadcastDomainEvent({
+      event: 'CallerIDReserved',
+      workspaceId,
+      publicToWorkspace: true,
+      payload: {
+        reservationId: result.reservation.id,
+        callerIdId: result.reservation.callerIdId,
+        state: 'reserved',
+        reservedByName: userName,
+        expiresAt: result.reservation.expiresAt,
+      },
+    });
+    return { ...result, browserToken, browserTokenError: null };
   }
 
   initiate(

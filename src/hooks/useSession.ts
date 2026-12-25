@@ -25,6 +25,18 @@ export function useSession(options: {
   const [data, setData] = useState<BootstrapPayload | null>(null);
   const [isDark, setIsDark] = useState(() => document.documentElement.classList.contains('dark'));
   const socketRef = useRef<Socket | null>(null);
+  const refreshTimerRef = useRef<number | null>(null);
+
+  const scheduleBootstrap = useCallback(() => {
+    if (refreshTimerRef.current !== null) {
+      window.clearTimeout(refreshTimerRef.current);
+    }
+    refreshTimerRef.current = window.setTimeout(() => {
+      refreshTimerRef.current = null;
+      void loadBootstrapRef.current();
+    }, 350);
+  }, []);
+  const loadBootstrapRef = useRef<() => Promise<void>>(async () => {});
 
   const loadBootstrap = useCallback(async () => {
     try {
@@ -59,9 +71,12 @@ export function useSession(options: {
     }
   }, [navigate]);
 
+  loadBootstrapRef.current = loadBootstrap;
+
   const connectSocket = useCallback(
     (token: string) => {
       socketRef.current?.disconnect();
+      const skipBootstrapEvents = new Set(['CallerIDReserved', 'CallerIDReleased', 'CallStarted']);
       socketRef.current = createSocketConnection(token, {
         onEvent: (evt, payload) => {
           if (evt === 'ReminderDue') {
@@ -70,9 +85,15 @@ export function useSession(options: {
           } else if (payload?.notification?.title) {
             toast.info(payload.notification.title);
           }
-          void loadBootstrap();
+          if (!skipBootstrapEvents.has(evt)) {
+            scheduleBootstrap();
+          }
         },
         onServerDisconnect: () => {
+          if (refreshTimerRef.current !== null) {
+            window.clearTimeout(refreshTimerRef.current);
+            refreshTimerRef.current = null;
+          }
           sessionService.setToken(null);
           setData(null);
           onSessionCleared?.();
@@ -81,7 +102,7 @@ export function useSession(options: {
         },
       });
     },
-    [loadBootstrap, navigateAuth, onSessionCleared]
+    [navigateAuth, onSessionCleared, scheduleBootstrap]
   );
 
   useEffect(() => {
@@ -116,6 +137,10 @@ export function useSession(options: {
     mq.addEventListener('change', onMq);
     return () => {
       mq.removeEventListener('change', onMq);
+      if (refreshTimerRef.current !== null) {
+        window.clearTimeout(refreshTimerRef.current);
+        refreshTimerRef.current = null;
+      }
       socketRef.current?.disconnect();
     };
   }, [connectSocket, loadBootstrap, setAuthRouteState]);

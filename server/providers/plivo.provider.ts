@@ -63,8 +63,19 @@ function buildAuth(credentials: Record<string, string>) {
 
 function extractAxiosError(err: unknown): string {
   if (axios.isAxiosError(err)) {
-    const data = err.response?.data as { error?: string; message?: string } | undefined;
-    return data?.error || data?.message || err.message;
+    const status = err.response?.status;
+    const rawData = err.response?.data;
+    if (rawData && typeof rawData === 'object') {
+      const data = rawData as { error?: string; message?: string };
+      if (data.error) return status ? `${status}: ${data.error}` : data.error;
+      if (data.message) return status ? `${status}: ${data.message}` : data.message;
+      const serialized = JSON.stringify(rawData).slice(0, 300);
+      if (serialized && serialized !== '{}') return status ? `${status}: ${serialized}` : serialized;
+    } else if (typeof rawData === 'string' && rawData.trim()) {
+      const snippet = rawData.trim().slice(0, 300);
+      return status ? `${status}: ${snippet}` : snippet;
+    }
+    return status ? `${err.message} (HTTP ${status})` : err.message;
   }
   return err instanceof Error ? err.message : String(err);
 }

@@ -53,8 +53,25 @@ function authHeaders(credentials: Record<string, string>) {
 
 function extractAxiosError(err: unknown): string {
   if (axios.isAxiosError(err)) {
-    const data = err.response?.data as { errors?: { detail?: string; title?: string }[] } | undefined;
-    return data?.errors?.[0]?.detail || data?.errors?.[0]?.title || err.message;
+    const status = err.response?.status;
+    const rawData = err.response?.data;
+    if (rawData && typeof rawData === 'object') {
+      const data = rawData as {
+        errors?: { detail?: string; title?: string }[];
+        message?: string;
+        error?: string;
+      };
+      const firstErr = data.errors?.[0]?.detail || data.errors?.[0]?.title;
+      if (firstErr) return status ? `${status}: ${firstErr}` : firstErr;
+      if (data.message) return status ? `${status}: ${data.message}` : data.message;
+      if (data.error) return status ? `${status}: ${data.error}` : data.error;
+      const serialized = JSON.stringify(rawData).slice(0, 300);
+      if (serialized && serialized !== '{}') return status ? `${status}: ${serialized}` : serialized;
+    } else if (typeof rawData === 'string' && rawData.trim()) {
+      const snippet = rawData.trim().slice(0, 300);
+      return status ? `${status}: ${snippet}` : snippet;
+    }
+    return status ? `${err.message} (HTTP ${status})` : err.message;
   }
   return err instanceof Error ? err.message : String(err);
 }

@@ -68,8 +68,27 @@ function buildAuth(credentials: Record<string, string>) {
 
 function extractAxiosError(err: unknown): string {
   if (axios.isAxiosError(err)) {
-    const data = err.response?.data as { message?: string; error?: string } | undefined;
-    return data?.message || data?.error || err.message;
+    const status = err.response?.status;
+    const rawData = err.response?.data;
+    if (rawData && typeof rawData === 'object') {
+      const data = rawData as {
+        message?: string;
+        error?: string;
+        errors?: unknown;
+      };
+      if (data.message) return status ? `${status}: ${data.message}` : data.message;
+      if (data.error) return status ? `${status}: ${data.error}` : data.error;
+      if (data.errors) {
+        const serialized = JSON.stringify(data.errors).slice(0, 300);
+        return status ? `${status}: ${serialized}` : serialized;
+      }
+      const serialized = JSON.stringify(rawData).slice(0, 300);
+      if (serialized && serialized !== '{}') return status ? `${status}: ${serialized}` : serialized;
+    } else if (typeof rawData === 'string' && rawData.trim()) {
+      const snippet = rawData.trim().slice(0, 300);
+      return status ? `${status}: ${snippet}` : snippet;
+    }
+    return status ? `${err.message} (HTTP ${status})` : err.message;
   }
   return err instanceof Error ? err.message : String(err);
 }
@@ -191,11 +210,14 @@ export const signalwireProvider: TelephonyProviderAdapter = {
       const res = await axios.post(
         `https://${space}/api/relay/rest/jwt`,
         {
-          resource: `/public/${credentials.defaultRelayRoom || 'ringly-voice'}`,
-          expires_in: 300,
-          user_name: reference,
+          resource: reference,
+          expires_in: 5,
         },
-        { auth: buildAuth(credentials), timeout: 10_000 }
+        {
+          auth: buildAuth(credentials),
+          headers: { 'Content-Type': 'application/json' },
+          timeout: 10_000,
+        }
       );
       const jwtToken = (res.data as { jwt_token?: string; token?: string }).jwt_token ||
         (res.data as { token?: string }).token;

@@ -440,7 +440,10 @@ export const DialerView: React.FC<DialerViewProps> = ({
         contactId: matchedContact?.id ?? null,
       });
       if (authRes.browserTokenError) {
+        setPhase('idle');
         setAuthError(authRes.browserTokenError);
+        toast.error(authRes.browserTokenError);
+        return;
       }
       if (authRes.recentlyContactedWarning && authRes.recentlyContactedAt) {
         setRecentWarning(`Recently dialed on ${new Date(authRes.recentlyContactedAt).toLocaleString()}.`);
