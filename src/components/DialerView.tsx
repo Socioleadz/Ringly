@@ -12,14 +12,12 @@ import {
   Play,
   Square,
   Clock,
-  Check,
   X,
   Search,
   Grid3x3,
   PauseCircle,
   Edit3,
   Save,
-  Volume2,
   User as UserIcon,
   CircleDot,
   Layers,
@@ -29,7 +27,7 @@ import { useCalls } from '../hooks/useCalls';
 import { useWebRTC } from '../hooks/useWebRTC';
 import { useScripts } from '../hooks/useScripts';
 import { useContacts } from '../hooks/useContacts';
-import type { BrowserTokenPayload } from '../services/call.service';
+import { ApiError } from '../api/httpClient';
 import { formatDuration, formatLocalTime, OUTCOME_LABELS, playDtmfTone } from '../lib/dtmf';
 import { BootstrapPayload, CallOutcome, CallRecord, Contact } from '../lib/types';
 import { AudioPlayerModal, RecordingGrant, UserAvatar } from './AudioPlayerModal';
@@ -45,7 +43,7 @@ interface DialerViewProps {
   onCallActiveChange?: (active: boolean) => void;
 }
 
-type DialPhase = 'idle' | 'authorizing' | 'reserved' | 'active' | 'outcome';
+type DialPhase = 'idle' | 'authorizing' | 'active' | 'outcome';
 
 const KEYPAD_BUTTONS = [
   { key: '1', sub: '' },
@@ -101,7 +99,6 @@ export const DialerView: React.FC<DialerViewProps> = ({
     authorizeCall,
     initiateCall,
     completeCall,
-    cancelReservation,
     controlRecording,
     uploadRecordingSegment,
     requestRecordingAccess,
@@ -130,22 +127,11 @@ export const DialerView: React.FC<DialerViewProps> = ({
   const [callSeconds, setCallSeconds] = useState(0);
   const [authError, setAuthError] = useState<string | null>(null);
   const [recentWarning, setRecentWarning] = useState<string | null>(null);
-  const [reservationId, setReservationId] = useState<string | null>(null);
-  const [reservationExpiresAt, setReservationExpiresAt] = useState<string | null>(null);
-  const [heldUsd, setHeldUsd] = useState<number>(0);
-  const [recordingPolicy, setRecordingPolicy] = useState<{
-    enabled: boolean;
-    method: string;
-    jurisdiction: string;
-    version: number;
-    announcementText: string;
-  } | null>(null);
   const [activeCall, setActiveCall] = useState<CallRecord | null>(null);
   const [notes, setNotes] = useState('');
   const [callbackDate, setCallbackDate] = useState('');
   const [micState, setMicState] = useState<'unknown' | 'granted' | 'denied'>('unknown');
   const [micError, setMicError] = useState<string | null>(null);
-  const [browserToken, setBrowserToken] = useState<BrowserTokenPayload | null>(null);
 
   // Live microphone & multi-segment MediaRecorder state
   const [liveStream, setLiveStream] = useState<MediaStream | null>(null);
@@ -427,7 +413,14 @@ export const DialerView: React.FC<DialerViewProps> = ({
     }
   };
 
-  const handleAuthorize = async () => {
+  const isExpiredReservationError = (err: unknown): boolean => {
+    if (err instanceof ApiError) {
+      return err.code === 'RESERVATION_EXPIRED' || err.code === 'RESERVATION_INVALID_STATE';
+    }
+    return err instanceof Error && /expired|state "expired"/i.test(err.message);
+  };
+
+  const handlePlaceCall = async () => {
     if (!activeCallerId) {
       setAuthError('No caller ID available. Ask your Admin to assign a line.');
       return;
@@ -440,44 +433,38 @@ export const DialerView: React.FC<DialerViewProps> = ({
     setRecentWarning(null);
     setPhase('authorizing');
 
-    try {
-      const res = await authorizeCall({
+    const runAttempt = async (allowReauthRetry: boolean): Promise<void> => {
+      const authRes = await authorizeCall({
         callerIdId: activeCallerId.id,
         destination: dialInput,
         contactId: matchedContact?.id ?? null,
       });
-      setReservationId(res.reservation.id);
-      setReservationExpiresAt(res.reservation.expiresAt);
-      setHeldUsd(res.reservation.heldAmountUsd);
-      setRecordingPolicy(res.recordingPolicy);
-      setBrowserToken(res.browserToken ?? null);
-      if (res.browserTokenError) {
-        setAuthError(res.browserTokenError);
+      if (authRes.browserTokenError) {
+        setAuthError(authRes.browserTokenError);
       }
-      if (res.recentlyContactedWarning && res.recentlyContactedAt) {
-        setRecentWarning(`Recently dialed on ${new Date(res.recentlyContactedAt).toLocaleString()}.`);
+      if (authRes.recentlyContactedWarning && authRes.recentlyContactedAt) {
+        setRecentWarning(`Recently dialed on ${new Date(authRes.recentlyContactedAt).toLocaleString()}.`);
       }
-      setPhase('reserved');
-      onRefresh();
-    } catch (err) {
-      setPhase('idle');
-      const msg = err instanceof Error ? err.message : 'Outbound call blocked by policy.';
-      setAuthError(msg);
-      toast.error(msg);
-    }
-  };
 
-  const handleInitiate = async (consentDecision: 'granted' | 'refused' | 'pending') => {
-    if (!reservationId) return;
-    try {
-      const res = await initiateCall({
-        reservationId,
-        recordingRequested: Boolean(recordingPolicy?.enabled && consentDecision !== 'refused'),
-        consentDecision,
-        dtmfDigit: consentDecision === 'granted' && recordingPolicy?.method === 'dtmf_keypress' ? '1' : consentDecision === 'refused' ? '2' : undefined,
-      });
-      setActiveCall(res.call);
-      activeCallRef.current = res.call;
+      const policyEnabled = Boolean(authRes.recordingPolicy?.enabled);
+      let initRes;
+      try {
+        initRes = await initiateCall({
+          reservationId: authRes.reservation.id,
+          recordingRequested: policyEnabled,
+          consentDecision: policyEnabled ? 'granted' : 'refused',
+          dtmfDigit: policyEnabled && authRes.recordingPolicy?.method === 'dtmf_keypress' ? '1' : undefined,
+        });
+      } catch (initErr) {
+        if (allowReauthRetry && isExpiredReservationError(initErr)) {
+          // Never reuse an expired reservation — request one fresh authorization automatically.
+          return runAttempt(false);
+        }
+        throw initErr;
+      }
+
+      setActiveCall(initRes.call);
+      activeCallRef.current = initRes.call;
       setCallSeconds(0);
       setMuted(false);
       setOnHold(false);
@@ -486,57 +473,40 @@ export const DialerView: React.FC<DialerViewProps> = ({
       setSavedSegmentsCount(0);
       onRefresh();
 
-      if (res.reservation.state === 'uncertain') {
+      if (initRes.reservation.state === 'uncertain') {
         setPhase('idle');
-        setReservationId(null);
-        setBrowserToken(null);
         setAuthError('Provider response timed out: reservation held in UNCERTAIN state pending Admin verification.');
         toast.warning('Reservation held in UNCERTAIN state.');
         return;
       }
-      if (res.call.status === 'failed') {
+      if (initRes.call.status === 'failed') {
         setPhase('idle');
-        setReservationId(null);
-        setBrowserToken(null);
         setAuthError('Provider rejected origination. Reservation released.');
         return;
       }
 
-      if (browserToken) {
-        connectWebRTC(browserToken).catch((err) => {
+      if (authRes.browserToken) {
+        connectWebRTC(authRes.browserToken).catch((err) => {
           toast.error(err instanceof Error ? err.message : 'WebRTC audio session failed to connect.');
         });
       }
 
       setPhase('active');
       const stream = await acquireMicStream();
-      if (stream && res.call.recording?.status === 'recording') {
+      if (stream && initRes.call.recording?.status === 'recording') {
         startLocalRecorderSegment(stream);
       }
+    };
+
+    try {
+      await runAttempt(true);
     } catch (err) {
       setPhase('idle');
-      setReservationId(null);
-      setBrowserToken(null);
       disconnectWebRTC();
-      const msg = err instanceof Error ? err.message : 'Failed to initiate call.';
+      const msg = err instanceof Error ? err.message : 'Failed to place call.';
       setAuthError(msg);
       toast.error(msg);
     }
-  };
-
-  const handleCancelReservation = async () => {
-    if (!reservationId) return;
-    try {
-      await cancelReservation(reservationId);
-    } catch {
-      // ignore if expired
-    }
-    disconnectWebRTC();
-    setBrowserToken(null);
-    setReservationId(null);
-    setPhase('idle');
-    onRefresh();
-    toast.info('Reservation released.');
   };
 
   const handleRecordingAction = async (action: 'start' | 'pause' | 'resume' | 'stop' | 'consent_grant' | 'consent_refuse') => {
@@ -572,7 +542,6 @@ export const DialerView: React.FC<DialerViewProps> = ({
 
   const handleEndCall = async () => {
     hangupWebRTC();
-    setBrowserToken(null);
     // Persist any active audio segment BEFORE moving to Log Outcome (works even if user never logs outcome!)
     await flushCurrentSegment(true);
     releaseMicStream();
@@ -598,7 +567,6 @@ export const DialerView: React.FC<DialerViewProps> = ({
         toast.success('Call outcome saved.');
       }
       setActiveCall(null);
-      setReservationId(null);
       setNotes('');
       setCallbackDate('');
       setCallSeconds(0);
@@ -867,7 +835,6 @@ export const DialerView: React.FC<DialerViewProps> = ({
             </button>
           </div>
         </header>
-
         {/* Focused Body: Center Handset + Optional Side-by-Side Script Panel */}
         <div className="flex-1 flex overflow-hidden">
           {/* Main Call Canvas */}
@@ -1429,7 +1396,7 @@ export const DialerView: React.FC<DialerViewProps> = ({
                     <button
                       type="button"
                       disabled={phase === 'authorizing'}
-                      onClick={handleAuthorize}
+                      onClick={handlePlaceCall}
                       aria-label="Place call"
                       className="w-16 h-16 rounded-full bg-emerald-600 hover:bg-emerald-500 active:scale-95 text-white shadow-lg shadow-emerald-600/25 flex items-center justify-center transition-all cursor-pointer disabled:opacity-60"
                     >
@@ -1447,7 +1414,7 @@ export const DialerView: React.FC<DialerViewProps> = ({
                   </div>
 
                   {phase === 'authorizing' && (
-                    <p className="text-center text-xs text-neutral-500">Verifying compliance, DNC & spending cap…</p>
+                    <p className="text-center text-xs text-neutral-500">Connecting call & starting recording…</p>
                   )}
 
                   {authError && (
@@ -1469,69 +1436,6 @@ export const DialerView: React.FC<DialerViewProps> = ({
               </>
             )}
 
-            {phase === 'reserved' && recordingPolicy && (
-              <div className="flex-1 flex flex-col justify-between py-2 space-y-5">
-                <div className="text-center space-y-2">
-                  <div className="w-14 h-14 mx-auto rounded-full bg-emerald-50 dark:bg-emerald-950/40 text-emerald-600 dark:text-emerald-400 flex items-center justify-center">
-                    <Volume2 className="w-6 h-6" />
-                  </div>
-                  <p className="text-xs font-medium text-emerald-600 dark:text-emerald-400">
-                    Line locked · Hold ${heldUsd.toFixed(2)} USD
-                  </p>
-                  <h2 className="text-lg font-semibold text-neutral-900 dark:text-white">
-                    {matchedContact?.name || dialInput}
-                  </h2>
-                  <p className="text-xs text-neutral-500 font-mono">
-                    {recordingPolicy.jurisdiction} · Policy v{recordingPolicy.version}
-                    {reservationExpiresAt ? ` · Exp ${new Date(reservationExpiresAt).toLocaleTimeString()}` : ''}
-                  </p>
-                </div>
-
-                {recordingPolicy.announcementText && (
-                  <div className="rounded-xl bg-neutral-50 dark:bg-black border border-neutral-200 dark:border-neutral-800 p-4 text-xs text-neutral-700 dark:text-neutral-300 leading-relaxed">
-                    “{recordingPolicy.announcementText}”
-                  </div>
-                )}
-
-                <div className="space-y-2.5">
-                  {recordingPolicy.enabled ? (
-                    <>
-                      <button
-                        type="button"
-                        onClick={() => handleInitiate('granted')}
-                        className="w-full inline-flex items-center justify-center gap-2 rounded-xl bg-emerald-600 hover:bg-emerald-500 text-white py-3 text-sm font-semibold cursor-pointer"
-                      >
-                        <Check className="w-4 h-4" />
-                        Dial & record (consent granted)
-                      </button>
-                      <button
-                        type="button"
-                        onClick={() => handleInitiate('refused')}
-                        className="w-full inline-flex items-center justify-center gap-2 rounded-xl border border-neutral-300 dark:border-neutral-700 bg-white dark:bg-[#171717] hover:bg-neutral-50 dark:hover:bg-neutral-800 text-neutral-800 dark:text-neutral-200 py-2.5 text-sm font-medium cursor-pointer"
-                      >
-                        Dial unrecorded
-                      </button>
-                    </>
-                  ) : (
-                    <button
-                      type="button"
-                      onClick={() => handleInitiate('refused')}
-                      className="w-full inline-flex items-center justify-center gap-2 rounded-xl bg-emerald-600 hover:bg-emerald-500 text-white py-3 text-sm font-semibold cursor-pointer"
-                    >
-                      <Phone className="w-4 h-4" />
-                      Dial unrecorded (policy required)
-                    </button>
-                  )}
-                  <button
-                    type="button"
-                    onClick={handleCancelReservation}
-                    className="w-full py-2 text-xs text-neutral-500 hover:text-neutral-900 dark:hover:text-neutral-200 cursor-pointer"
-                  >
-                    Cancel & release line
-                  </button>
-                </div>
-              </div>
-            )}
 
             {/* WRAP-UP / LOG OUTCOME WITH CUSTOM CALENDAR DATE-TIME PICKER */}
             {phase === 'outcome' && activeCall && (

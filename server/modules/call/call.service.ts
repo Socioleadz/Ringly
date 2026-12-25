@@ -72,10 +72,10 @@ export interface AuthorizeCallResult {
   };
 }
 
-export async function authorizeAndReserveCall(
+async function authorizeAndReserveWithCredentials(
   store: RinglyStore,
   input: AuthorizeCallInput
-): Promise<AuthorizeCallResult> {
+): Promise<{ result: AuthorizeCallResult; encryptedCredentials: string | null }> {
   const now = input.now ?? new Date();
   const nowMs = now.getTime();
 
@@ -272,7 +272,7 @@ export async function authorizeAndReserveCall(
       throw createAppError(409, 'CONTACT_BUSY', `Contact ${contact.name} is already reserved on another outbound call.`);
     }
 
-    const ttlSeconds = Math.min(60, Math.max(30, input.reservationTtlSeconds ?? 45));
+    const ttlSeconds = Math.min(60, Math.max(30, input.reservationTtlSeconds ?? 60));
     const reservation: Reservation = {
       id: `res_${crypto.randomUUID().slice(0, 12)}`,
       workspaceId: workspace.id,
@@ -319,22 +319,33 @@ export async function authorizeAndReserveCall(
     });
 
     return {
-      reservation,
-      destinationE164: normalized.e164,
-      destinationCountry: normalized.country,
-      destinationTimezone: destTz,
-      jurisdiction: normalized.jurisdiction,
-      recentlyContactedWarning,
-      recentlyContactedAt: recentCall?.startedAt ?? null,
-      recordingPolicy: {
-        enabled: policy.enabled && policy.consentMethod !== 'disabled',
-        method: policy.consentMethod,
-        jurisdiction: policy.jurisdiction,
-        version: policy.version,
-        announcementText: policy.announcementText,
+      result: {
+        reservation,
+        destinationE164: normalized.e164,
+        destinationCountry: normalized.country,
+        destinationTimezone: destTz,
+        jurisdiction: normalized.jurisdiction,
+        recentlyContactedWarning,
+        recentlyContactedAt: recentCall?.startedAt ?? null,
+        recordingPolicy: {
+          enabled: policy.enabled && policy.consentMethod !== 'disabled',
+          method: policy.consentMethod,
+          jurisdiction: policy.jurisdiction,
+          version: policy.version,
+          announcementText: policy.announcementText,
+        },
       },
+      encryptedCredentials: providerConn.encryptedCredentials ?? null,
     };
   });
+}
+
+export async function authorizeAndReserveCall(
+  store: RinglyStore,
+  input: AuthorizeCallInput
+): Promise<AuthorizeCallResult> {
+  const { result } = await authorizeAndReserveWithCredentials(store, input);
+  return result;
 }
 
 export async function initiateCallFromReservation(
@@ -1050,22 +1061,19 @@ export class CallService {
   constructor(private readonly store: RinglyStore) {}
 
   async authorize(workspaceId: string, userId: string, input: { callerIdId: string; destination: string; contactId?: string | null }) {
-    const result = await authorizeAndReserveCall(this.store, {
+    const { result, encryptedCredentials } = await authorizeAndReserveWithCredentials(this.store, {
       workspaceId,
       userId,
       callerIdId: input.callerIdId,
       destinationRaw: input.destination,
       contactId: input.contactId,
+      reservationTtlSeconds: 60,
     });
     const adapter = getProviderAdapter(result.reservation.providerId);
-    const snap = await this.store.getSnapshot();
-    const conn = snap.providerConnections.find(
-      (p) => p.id === result.reservation.providerConnectionId && p.workspaceId === workspaceId
-    );
     let credentials: Record<string, string> | null = null;
-    if (conn?.encryptedCredentials) {
+    if (encryptedCredentials) {
       try {
-        credentials = JSON.parse(decryptSecret(conn.encryptedCredentials)) as Record<string, string>;
+        credentials = JSON.parse(decryptSecret(encryptedCredentials)) as Record<string, string>;
       } catch {
         credentials = null;
       }
