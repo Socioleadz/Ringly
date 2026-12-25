@@ -39,8 +39,9 @@ export function broadcastDomainEvent(evt: RinglyDomainEvent): void {
   }
 
   if (evt.userId) {
-    ioInstance.to(`user:${evt.userId}`).emit(evt.event, evt.payload);
-    ioInstance.to(`workspace:${evt.workspaceId}:admins`).emit(evt.event, evt.payload);
+    ioInstance
+      .to([`user:${evt.userId}`, `workspace:${evt.workspaceId}:admins`])
+      .emit(evt.event, evt.payload);
   }
 }
 

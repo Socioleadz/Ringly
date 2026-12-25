@@ -13,7 +13,11 @@ function resolveWebhookBaseUrl(req: AuthRequest): string {
   if (configured && /^https?:\/\//i.test(configured)) {
     return configured;
   }
-  return `${req.protocol}://${req.get('host')}`;
+  const forwardedProto = req.headers['x-forwarded-proto'];
+  const proto = (Array.isArray(forwardedProto) ? forwardedProto[0] : forwardedProto)
+    ?.split(',')[0]
+    ?.trim() || req.protocol;
+  return `${proto}://${req.get('host')}`;
 }
 
 export class CallController {

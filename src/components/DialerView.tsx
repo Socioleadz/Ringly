@@ -476,14 +476,20 @@ export const DialerView: React.FC<DialerViewProps> = ({
       setSavedSegmentsCount(0);
 
       if (initRes.reservation.state === 'uncertain') {
+        const detail =
+          initRes.errorMessage ||
+          'Provider response timed out: reservation held in UNCERTAIN state pending Admin verification.';
         setPhase('idle');
-        setAuthError('Provider response timed out: reservation held in UNCERTAIN state pending Admin verification.');
-        toast.warning('Reservation held in UNCERTAIN state.');
+        setAuthError(detail);
+        toast.warning(detail);
         return;
       }
       if (initRes.call.status === 'failed') {
+        const detail =
+          initRes.errorMessage || 'Provider rejected origination. Reservation released.';
         setPhase('idle');
-        setAuthError('Provider rejected origination. Reservation released.');
+        setAuthError(detail);
+        toast.error(detail);
         return;
       }
 

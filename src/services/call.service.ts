@@ -36,7 +36,13 @@ export const callService = {
     recordingRequested?: boolean;
     consentDecision?: 'granted' | 'refused' | 'pending';
     dtmfDigit?: string;
-  }) => httpClient.post<{ call: CallRecord; reservation: { state: string } }>('/calls/initiate', payload),
+  }) =>
+    httpClient.post<{
+      call: CallRecord;
+      reservation: { state: string };
+      errorCode?: string | null;
+      errorMessage?: string | null;
+    }>('/calls/initiate', payload),
 
   complete: (
     callId: string,

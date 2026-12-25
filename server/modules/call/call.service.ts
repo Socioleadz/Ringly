@@ -876,7 +876,12 @@ export async function initiateCallFromReservation(
           data: { statusHistoryJson: asJson(nextHistory), updatedAt: now },
         })
       );
-      return { call: updatedCall, reservation: updatedRes };
+      return {
+        call: updatedCall,
+        reservation: updatedRes,
+        errorCode: providerResult.errorCode ?? 'PROVIDER_TIMEOUT',
+        errorMessage: providerResult.errorMessage ?? 'Provider response timed out.',
+      };
     } else {
       const updatedRes = mapReservationRow(
         await tx.reservation.update({
@@ -917,7 +922,12 @@ export async function initiateCallFromReservation(
         publicToWorkspace: true,
         payload: { reservationId: updatedRes.id, callerIdId: updatedRes.callerIdId, state: 'released' },
       });
-      return { call: updatedCall, reservation: updatedRes };
+      return {
+        call: updatedCall,
+        reservation: updatedRes,
+        errorCode: providerResult.errorCode ?? 'PROVIDER_REJECTED',
+        errorMessage: providerResult.errorMessage ?? 'Provider rejected call request.',
+      };
     }
   });
 }
