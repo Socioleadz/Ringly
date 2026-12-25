@@ -1,7 +1,8 @@
-import { getWorkspaceCompanyProfile, RinglyStore } from '../../database/index.ts';
-import type { User } from '../../database/types.ts';
+import { getWorkspaceCompanyProfile, type RinglyStore } from '../../database/index.ts';
+import { asJson, mapWorkspaceRow } from '../../database/mappers.ts';
+import type { CompanyProfile, User } from '../../database/types.ts';
 import { createAppError } from '../../utils/appError.ts';
-import { appendAudit } from '../../utils/audit.ts';
+import { createAuditLog } from '../../utils/audit.ts';
 import { isSafeHttpUrl } from '../../utils/crypto.ts';
 import { broadcastDomainEvent } from '../../utils/events.ts';
 
@@ -17,10 +18,11 @@ export class CompanyService {
   constructor(private readonly store: RinglyStore) {}
 
   async getPublicCompany() {
-    const snap = await this.store.getSnapshot();
-    const primary = snap.workspaces[0];
-    if (!primary) return { company: null, initialized: false };
-    const profile = getWorkspaceCompanyProfile(primary);
+    const primaryRow = await this.store.prisma.workspace.findFirst({
+      orderBy: { createdAt: 'asc' },
+    });
+    if (!primaryRow) return { company: null, initialized: false };
+    const profile = getWorkspaceCompanyProfile(mapWorkspaceRow(primaryRow));
     return {
       initialized: true,
       company: {
@@ -49,36 +51,46 @@ export class CompanyService {
         'Logo must be a valid https:// URL or PNG/JPEG/WebP image under 250KB.'
       );
     }
-    return this.store.withTransaction((db) => {
-      const ws = db.workspaces.find((w) => w.id === workspaceId)!;
-      const now = new Date().toISOString();
-      ws.name = input.name.trim();
-      ws.companyProfile = {
+
+    return this.store.withDbTransaction(async (tx) => {
+      const existing = await tx.workspace.findUnique({ where: { id: workspaceId } });
+      if (!existing) throw createAppError(404, 'WORKSPACE_NOT_FOUND', 'Workspace not found.');
+
+      const now = new Date();
+      const companyProfile: CompanyProfile = {
         name: input.name.trim(),
         address: input.address.trim(),
         email: input.email.trim(),
         phone: input.phone.trim(),
         website: input.website.trim(),
         logoUrl: input.logoUrl.trim(),
-        updatedAt: now,
+        updatedAt: now.toISOString(),
         updatedByUserId: actor.id,
       };
-      ws.updatedAt = now;
-      appendAudit(db, {
-        workspaceId: ws.id,
+
+      await tx.workspace.update({
+        where: { id: workspaceId },
+        data: {
+          name: companyProfile.name,
+          companyProfileJson: asJson(companyProfile),
+          updatedAt: now,
+        },
+      });
+      await createAuditLog(tx, {
+        workspaceId,
         actor,
         action: 'company.profile_updated',
         resourceType: 'company',
-        resourceId: ws.id,
-        metadata: { name: ws.companyProfile.name },
+        resourceId: workspaceId,
+        metadata: { name: companyProfile.name },
       });
       broadcastDomainEvent({
         event: 'CompanyUpdated',
-        workspaceId: ws.id,
+        workspaceId,
         publicToWorkspace: true,
-        payload: { company: ws.companyProfile },
+        payload: { company: companyProfile },
       });
-      return ws.companyProfile;
+      return companyProfile;
     });
   }
 }

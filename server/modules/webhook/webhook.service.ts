@@ -1,5 +1,11 @@
 import crypto from 'crypto';
-import { RinglyStore } from '../../database/index.ts';
+import type { RinglyStore } from '../../database/index.ts';
+import {
+  asJson,
+  mapCallRow,
+  mapProviderConnectionRow,
+  mapWorkspaceRow,
+} from '../../database/mappers.ts';
 import type { ProviderConnection, ProviderId } from '../../database/types.ts';
 import { getProviderAdapter } from '../../providers/adapters.ts';
 import type { ProviderAnswerResponse } from '../../providers/types.ts';
@@ -52,20 +58,34 @@ async function resolveConnectionForWebhook(
   reservationId?: string,
   providerCallId?: string
 ): Promise<ProviderConnection | undefined> {
-  const snap = await store.getSnapshot();
   if (reservationId) {
-    const res = snap.reservations.find((r) => r.id === reservationId);
-    if (res) {
-      return snap.providerConnections.find((p) => p.id === res.providerConnectionId);
+    const res = await store.prisma.reservation.findUnique({
+      where: { id: reservationId },
+      select: { providerConnectionId: true },
+    });
+    if (res?.providerConnectionId) {
+      const connRow = await store.prisma.providerConnection.findUnique({
+        where: { id: res.providerConnectionId },
+      });
+      if (connRow) return mapProviderConnectionRow(connRow);
     }
   }
   if (providerCallId) {
-    const call = snap.calls.find((c) => c.providerCallId === providerCallId);
-    if (call) {
-      return snap.providerConnections.find((p) => p.id === call.providerConnectionId);
+    const call = await store.prisma.call.findFirst({
+      where: { providerCallId },
+      select: { providerConnectionId: true },
+    });
+    if (call?.providerConnectionId) {
+      const connRow = await store.prisma.providerConnection.findUnique({
+        where: { id: call.providerConnectionId },
+      });
+      if (connRow) return mapProviderConnectionRow(connRow);
     }
   }
-  return snap.providerConnections.find((p) => p.providerId === providerId && p.enabled);
+  const fallback = await store.prisma.providerConnection.findFirst({
+    where: { providerId, enabled: true },
+  });
+  return fallback ? mapProviderConnectionRow(fallback) : undefined;
 }
 
 export async function processProviderWebhook(
@@ -113,60 +133,90 @@ export async function processProviderWebhook(
   const parsed = parsedPreview;
 
   let recordingIngestTarget: { workspaceId: string; callId: string } | null = null;
-  const txResult = await store.withTransaction((db) => {
-    const existingEvent = db.webhookEvents.find((w) => w.providerEventId === parsed.providerEventId);
+  const txResult = await store.withDbTransaction(async (tx) => {
+    const existingEvent = await tx.webhookEvent.findUnique({
+      where: { providerEventId: parsed.providerEventId },
+    });
     if (existingEvent) {
-      db.webhookEvents.unshift({
-        id: `whe_${crypto.randomUUID().slice(0, 8)}`,
-        workspaceId: existingEvent.workspaceId,
-        providerId: input.providerId,
-        providerEventId: `${parsed.providerEventId}:dup:${crypto.randomUUID().slice(0, 6)}`,
-        eventType: parsed.eventType,
-        direction: input.direction || 'event',
-        contentType: input.contentType || null,
-        signatureValid: true,
-        deduplicated: true,
-        applied: false,
-        rejectedReason: 'duplicate_event_id',
-        callId: existingEvent.callId,
-        reservationId: existingEvent.reservationId,
-        receivedAt: new Date().toISOString(),
+      await tx.webhookEvent.create({
+        data: {
+          id: `whe_${crypto.randomUUID().slice(0, 8)}`,
+          workspaceId: existingEvent.workspaceId,
+          providerId: input.providerId,
+          providerEventId: `${parsed.providerEventId}:dup:${crypto.randomUUID().slice(0, 6)}`,
+          eventType: parsed.eventType,
+          direction: input.direction || 'event',
+          contentType: input.contentType || null,
+          signatureValid: true,
+          deduplicated: true,
+          applied: false,
+          rejectedReason: 'duplicate_event_id',
+          callId: existingEvent.callId,
+          reservationId: existingEvent.reservationId,
+          receivedAt: new Date(),
+        },
       });
       return { accepted: true, deduplicated: true, applied: false, reason: 'Duplicate webhook ignored.' };
     }
 
     const reservation = parsed.reservationId
-      ? db.reservations.find((r) => r.id === parsed.reservationId)
-      : undefined;
-    const call =
-      (parsed.providerCallId ? db.calls.find((c) => c.providerCallId === parsed.providerCallId) : undefined) ||
-      (reservation?.callId ? db.calls.find((c) => c.id === reservation.callId) : undefined);
+      ? await tx.reservation.findUnique({ where: { id: parsed.reservationId } })
+      : null;
+
+    let callRow = parsed.providerCallId
+      ? await tx.call.findFirst({ where: { providerCallId: parsed.providerCallId } })
+      : null;
+    if (!callRow && reservation?.callId) {
+      callRow = await tx.call.findUnique({ where: { id: reservation.callId } });
+    }
+    const call = callRow ? mapCallRow(callRow) : null;
 
     const workspaceId =
       call?.workspaceId || reservation?.workspaceId || conn?.workspaceId || input.workspaceIdHint || 'unknown';
     let applied = false;
     let rejectedReason: string | null = null;
-    const nowIso = new Date().toISOString();
+    const now = new Date();
+    const nowIso = now.toISOString();
 
     if (call && parsed.callStatus) {
       if (TERMINAL_CALL_STATUSES.has(call.status)) {
         rejectedReason = `terminal_state_${call.status}_immutable`;
       } else {
-        call.status = parsed.callStatus;
-        if (parsed.callStatus === 'connected' && !call.answeredAt) call.answeredAt = nowIso;
+        const nextHistory = [
+          ...call.statusHistory,
+          {
+            status: parsed.callStatus,
+            source: 'webhook' as const,
+            providerEventId: parsed.providerEventId,
+            at: nowIso,
+          },
+        ];
+        const callUpdateData: Record<string, unknown> = {
+          status: parsed.callStatus,
+          statusHistoryJson: asJson(nextHistory),
+          updatedAt: now,
+        };
+        if (parsed.callStatus === 'connected' && !call.answeredAt) {
+          callUpdateData.answeredAt = now;
+        }
         if (TERMINAL_CALL_STATUSES.has(parsed.callStatus)) {
-          call.endedAt = nowIso;
-          if (parsed.durationSeconds !== undefined) call.durationSeconds = parsed.durationSeconds;
+          callUpdateData.endedAt = now;
+          if (parsed.durationSeconds !== undefined) callUpdateData.durationSeconds = parsed.durationSeconds;
           if (parsed.actualCostUsd !== undefined) {
-            call.actualCostUsd = parsed.actualCostUsd;
-            call.billedReconciled = true;
+            callUpdateData.actualCostUsd = parsed.actualCostUsd;
+            callUpdateData.billedReconciled = true;
           }
           if (reservation && UNRELEASED_RESERVATION_STATES.has(reservation.state)) {
-            reservation.state = 'released';
-            reservation.actualCostUsd = call.actualCostUsd ?? reservation.actualCostUsd;
-            reservation.releasedAt = nowIso;
-            reservation.releaseReason = `webhook_${parsed.callStatus}`;
-            reservation.updatedAt = nowIso;
+            await tx.reservation.update({
+              where: { id: reservation.id },
+              data: {
+                state: 'released',
+                actualCostUsd: parsed.actualCostUsd ?? reservation.actualCostUsd,
+                releasedAt: now,
+                releaseReason: `webhook_${parsed.callStatus}`,
+                updatedAt: now,
+              },
+            });
             broadcastDomainEvent({
               event: 'CallerIDReleased',
               workspaceId: reservation.workspaceId,
@@ -175,13 +225,10 @@ export async function processProviderWebhook(
             });
           }
         }
-        call.statusHistory.push({
-          status: parsed.callStatus,
-          source: 'webhook',
-          providerEventId: parsed.providerEventId,
-          at: nowIso,
+        await tx.call.update({
+          where: { id: call.id },
+          data: callUpdateData,
         });
-        call.updatedAt = nowIso;
         applied = true;
       }
     }
@@ -191,21 +238,23 @@ export async function processProviderWebhook(
       applied = true;
     }
 
-    db.webhookEvents.unshift({
-      id: `whe_${crypto.randomUUID().slice(0, 8)}`,
-      workspaceId,
-      providerId: input.providerId,
-      providerEventId: parsed.providerEventId,
-      eventType: parsed.eventType,
-      direction: input.direction || 'event',
-      contentType: input.contentType || null,
-      signatureValid: true,
-      deduplicated: false,
-      applied,
-      rejectedReason,
-      callId: call?.id ?? null,
-      reservationId: reservation?.id ?? null,
-      receivedAt: nowIso,
+    await tx.webhookEvent.create({
+      data: {
+        id: `whe_${crypto.randomUUID().slice(0, 8)}`,
+        workspaceId,
+        providerId: input.providerId,
+        providerEventId: parsed.providerEventId,
+        eventType: parsed.eventType,
+        direction: input.direction || 'event',
+        contentType: input.contentType || null,
+        signatureValid: true,
+        deduplicated: false,
+        applied,
+        rejectedReason,
+        callId: call?.id ?? null,
+        reservationId: reservation?.id ?? null,
+        receivedAt: now,
+      },
     });
 
     return { accepted: true, deduplicated: false, applied, reason: rejectedReason ?? undefined };
@@ -280,19 +329,30 @@ export class WebhookService {
       }
     }
 
-    const snap = await this.store.getSnapshot();
     const reservation = parsed.reservationId
-      ? snap.reservations.find((r) => r.id === parsed.reservationId)
-      : undefined;
+      ? await this.store.prisma.reservation.findUnique({ where: { id: parsed.reservationId } })
+      : null;
 
     if (reservation) {
-      const callerId = snap.callerIds.find((c) => c.id === reservation.callerIdId);
-      const call = reservation.callId ? snap.calls.find((c) => c.id === reservation.callId) : undefined;
+      const [callerId, callRow] = await Promise.all([
+        this.store.prisma.callerIdNumber.findUnique({
+          where: { id: reservation.callerIdId },
+          select: { phoneE164: true },
+        }),
+        reservation.callId
+          ? this.store.prisma.call.findUnique({ where: { id: reservation.callId } })
+          : Promise.resolve(null),
+      ]);
+      const call = callRow ? mapCallRow(callRow) : null;
       const policy = call?.consent
-        ? snap.recordingPolicies.find(
-            (p) => p.workspaceId === reservation.workspaceId && p.jurisdiction === call.consent?.jurisdiction
-          )
-        : undefined;
+        ? await this.store.prisma.recordingPolicy.findFirst({
+            where: {
+              workspaceId: reservation.workspaceId,
+              jurisdiction: call.consent.jurisdiction,
+            },
+            select: { announcementText: true },
+          })
+        : null;
       return adapter.buildVoiceAnswerResponse({
         reservationId: reservation.id,
         callerIdE164: callerId?.phoneE164,
@@ -321,7 +381,10 @@ export class WebhookService {
       }
     }
 
-    const ws = conn ? snap.workspaces.find((w) => w.id === conn.workspaceId) : undefined;
+    const wsRow = conn
+      ? await this.store.prisma.workspace.findUnique({ where: { id: conn.workspaceId } })
+      : null;
+    const ws = wsRow ? mapWorkspaceRow(wsRow) : null;
     return adapter.buildVoiceAnswerResponse({
       recordEnabled: false,
       webhookBaseUrl: input.webhookBaseUrl,

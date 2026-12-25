@@ -3,7 +3,6 @@ import type {
   CompanyProfile,
   ProviderConnection,
   RecordingPolicy,
-  RinglyDatabase,
   SafeUser,
   User,
   Workspace,
@@ -56,33 +55,6 @@ export function defaultWorkspaceSettings(): WorkspaceSettings {
     recordingRetentionDays: 90,
     personalTargetMaxPerDay: 80,
     offboardingReassignToUserId: null,
-  };
-}
-
-export function createEmptyDb(): RinglyDatabase {
-  return {
-    workspaces: [],
-    users: [],
-    invitations: [],
-    passwordResetTokens: [],
-    refreshTokens: [],
-    categories: [],
-    contacts: [],
-    providerConnections: [],
-    callerIds: [],
-    suppressionEntries: [],
-    recordingPolicies: [],
-    reservations: [],
-    calls: [],
-    voicemails: [],
-    webhookEvents: [],
-    followUps: [],
-    reminders: [],
-    scripts: [],
-    targets: [],
-    notifications: [],
-    auditLogs: [],
-    jobRuns: [],
   };
 }
 

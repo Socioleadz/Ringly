@@ -1,15 +1,12 @@
-import { RinglyStore } from '../../database/index.ts';
+import type { RinglyStore } from '../../database/index.ts';
 
 export class NotificationService {
   constructor(private readonly store: RinglyStore) {}
 
   async markAllRead(workspaceId: string, userId: string) {
-    await this.store.withTransaction((db) => {
-      for (const n of db.notifications) {
-        if (n.workspaceId === workspaceId && n.userId === userId) {
-          n.read = true;
-        }
-      }
+    await this.store.prisma.notification.updateMany({
+      where: { workspaceId, userId, read: false },
+      data: { read: true },
     });
     return { ok: true };
   }

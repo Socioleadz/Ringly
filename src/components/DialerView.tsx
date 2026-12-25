@@ -471,7 +471,6 @@ export const DialerView: React.FC<DialerViewProps> = ({
       setInCallKeypad(false);
       setInCallScriptOpen(false);
       setSavedSegmentsCount(0);
-      onRefresh();
 
       if (initRes.reservation.state === 'uncertain') {
         setPhase('idle');
@@ -835,6 +834,7 @@ export const DialerView: React.FC<DialerViewProps> = ({
             </button>
           </div>
         </header>
+
         {/* Focused Body: Center Handset + Optional Side-by-Side Script Panel */}
         <div className="flex-1 flex overflow-hidden">
           {/* Main Call Canvas */}

@@ -68,7 +68,9 @@ describe('Strict Neon PostgreSQL Production-Readiness Verification', () => {
       const { workspace, users } = await createTestWorkspace(rawStore, 'Audio Test Org');
       const rep1 = users[1];
       const rep2 = users[2];
-      const callerIds = rawStore.snapshot.callerIds.filter((c) => c.workspaceId === workspace.id);
+      const callerIds = await rawStore.prisma.callerIdNumber.findMany({
+        where: { workspaceId: workspace.id },
+      });
 
       const auth = await authorizeAndReserveCall(store, {
         workspaceId: workspace.id,
@@ -136,7 +138,7 @@ describe('Strict Neon PostgreSQL Production-Readiness Verification', () => {
 
       // Compensating cleanup removes newly stored BYTEA row if metadata commit fails
       const deleteSpy = vi.spyOn(rawStore, 'deleteRecordingAudioSegment');
-      vi.spyOn(rawStore, 'withTransaction').mockRejectedValueOnce(new Error('Simulated DB write outage'));
+      vi.spyOn(rawStore, 'withDbTransaction').mockRejectedValueOnce(new Error('Simulated DB write outage'));
       await expect(
         service.uploadSegment({
           workspaceId: workspace.id,
@@ -229,7 +231,7 @@ describe('Strict Neon PostgreSQL Production-Readiness Verification', () => {
     it('rejects transactions and forwards auth DB errors loudly when PostgreSQL is unavailable', async () => {
       delete process.env.DATABASE_URL;
       const pgStore = new PgRinglyStore();
-      await expect(pgStore.withTransaction(async () => 'should-not-commit')).rejects.toThrow(/DATABASE_URL/i);
+      await expect(pgStore.withDbTransaction(async () => 'should-not-commit')).rejects.toThrow(/DATABASE_URL/i);
 
       const token = signJwt({ sub: 'usr_1', wid: 'ws_1', sv: 1 }, getJwtSecret(), 60);
       const { requireAuth } = createAuthMiddleware(pgStore);

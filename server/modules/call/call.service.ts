@@ -1,46 +1,76 @@
 import crypto from 'crypto';
-import { RinglyStore } from '../../database/index.ts';
+import type { RinglyStore } from '../../database/index.ts';
+import {
+  asJson,
+  asNullableJson,
+  mapCallerIdRow,
+  mapCallRow,
+  mapContactRow,
+  mapFollowUpRow,
+  mapProviderConnectionRow,
+  mapRecordingPolicyRow,
+  mapReservationRow,
+  mapUserRow,
+  mapWorkspaceRow,
+  toNum,
+  type PrismaTx,
+} from '../../database/mappers.ts';
 import type {
   CallOutcome,
   CallRecord,
-  Contact,
   FollowUp,
   ProviderId,
   Reservation,
-  RinglyDatabase,
   User,
 } from '../../database/types.ts';
 import { getProviderAdapter } from '../../providers/adapters.ts';
 import { createAppError } from '../../utils/appError.ts';
-import { appendAudit } from '../../utils/audit.ts';
+import { createAuditLog } from '../../utils/audit.ts';
 import { decryptSecret } from '../../utils/crypto.ts';
 import { broadcastDomainEvent } from '../../utils/events.ts';
-import { persistAndEmitNotification } from '../../utils/notifications.ts';
+import { createAndEmitNotification } from '../../utils/notifications.ts';
 import { checkCallingHours, getRateForCountry, normalizePhoneE164 } from '../../utils/phone.ts';
 import { TERMINAL_CALL_STATUSES, UNRELEASED_RESERVATION_STATES } from './call.constants.ts';
 
-function computeSpendUsd(
-  db: RinglyDatabase,
+const UNRELEASED_STATES_ARRAY = [...UNRELEASED_RESERVATION_STATES] as Array<
+  'reserved' | 'initiating' | 'active' | 'uncertain'
+>;
+
+async function computeSpendUsdFromTx(
+  tx: PrismaTx,
   workspaceId: string,
   userId: string | null,
-  sinceMs: number
-): number {
+  sinceDate: Date
+): Promise<number> {
+  const [unreleasedReservations, calls] = await Promise.all([
+    tx.reservation.findMany({
+      where: {
+        workspaceId,
+        ...(userId ? { userId } : {}),
+        createdAt: { gte: sinceDate },
+        state: { in: UNRELEASED_STATES_ARRAY },
+      },
+      select: { id: true, heldAmountUsd: true },
+    }),
+    tx.call.findMany({
+      where: {
+        workspaceId,
+        direction: 'outbound',
+        ...(userId ? { userId } : {}),
+        startedAt: { gte: sinceDate },
+      },
+      select: { reservationId: true, actualCostUsd: true, heldAmountUsd: true },
+    }),
+  ]);
+
+  const unreleasedIds = new Set(unreleasedReservations.map((r) => r.id));
   let total = 0;
-  for (const r of db.reservations) {
-    if (r.workspaceId !== workspaceId) continue;
-    if (userId && r.userId !== userId) continue;
-    if (new Date(r.createdAt).getTime() < sinceMs) continue;
-    if (UNRELEASED_RESERVATION_STATES.has(r.state)) total += r.heldAmountUsd;
+  for (const r of unreleasedReservations) {
+    total += toNum(r.heldAmountUsd);
   }
-  for (const c of db.calls) {
-    if (c.workspaceId !== workspaceId || c.direction !== 'outbound') continue;
-    if (userId && c.userId !== userId) continue;
-    if (new Date(c.startedAt).getTime() < sinceMs) continue;
-    if (c.reservationId) {
-      const res = db.reservations.find((r) => r.id === c.reservationId);
-      if (res && UNRELEASED_RESERVATION_STATES.has(res.state)) continue;
-    }
-    total += c.actualCostUsd ?? c.heldAmountUsd;
+  for (const c of calls) {
+    if (c.reservationId && unreleasedIds.has(c.reservationId)) continue;
+    total += c.actualCostUsd !== null && c.actualCostUsd !== undefined ? toNum(c.actualCostUsd) : toNum(c.heldAmountUsd);
   }
   return Number(total.toFixed(6));
 }
@@ -79,9 +109,19 @@ async function authorizeAndReserveWithCredentials(
   const now = input.now ?? new Date();
   const nowMs = now.getTime();
 
-  return store.withTransaction((db) => {
-    const workspace = db.workspaces.find((w) => w.id === input.workspaceId);
-    if (!workspace) throw createAppError(404, 'WORKSPACE_NOT_FOUND', 'Workspace not found.');
+  return store.withWorkspaceLock(`workspace:${input.workspaceId}`, async (tx) => {
+    const [wsRow, userRow, callerIdRow] = await Promise.all([
+      tx.workspace.findUnique({ where: { id: input.workspaceId } }),
+      tx.user.findFirst({
+        where: { id: input.userId, workspaceId: input.workspaceId, status: 'ACTIVE', deletedAt: null },
+      }),
+      tx.callerIdNumber.findFirst({
+        where: { id: input.callerIdId, workspaceId: input.workspaceId },
+      }),
+    ]);
+
+    if (!wsRow) throw createAppError(404, 'WORKSPACE_NOT_FOUND', 'Workspace not found.');
+    const workspace = mapWorkspaceRow(wsRow);
 
     if (workspace.outboundSuspended) {
       throw createAppError(
@@ -91,33 +131,47 @@ async function authorizeAndReserveWithCredentials(
       );
     }
 
-    const user = db.users.find(
-      (u) => u.id === input.userId && u.workspaceId === input.workspaceId && u.status === 'ACTIVE' && !u.deletedAt
-    );
-    if (!user) throw createAppError(403, 'USER_INACTIVE', 'Your account is not active for outbound calling.');
+    if (!userRow) throw createAppError(403, 'USER_INACTIVE', 'Your account is not active for outbound calling.');
+    const user = mapUserRow(userRow);
 
-    const callerId = db.callerIds.find((c) => c.id === input.callerIdId && c.workspaceId === input.workspaceId);
-    if (!callerId) throw createAppError(404, 'CALLER_ID_NOT_FOUND', 'Caller ID not found in this workspace.');
+    if (!callerIdRow) throw createAppError(404, 'CALLER_ID_NOT_FOUND', 'Caller ID not found in this workspace.');
+    const callerId = mapCallerIdRow(callerIdRow);
     if (callerId.status !== 'active' || !callerId.outboundCapable) {
-      throw createAppError(403, 'CALLER_ID_UNAVAILABLE', `Caller ID ${callerId.phoneE164} is not active for outbound calls.`);
+      throw createAppError(
+        403,
+        'CALLER_ID_UNAVAILABLE',
+        `Caller ID ${callerId.phoneE164} is not active for outbound calls.`
+      );
     }
     if (!callerId.approvedForOutbound) {
-      throw createAppError(403, 'CALLER_ID_NOT_APPROVED', `Admin must approve ${callerId.phoneE164} before outbound use.`);
+      throw createAppError(
+        403,
+        'CALLER_ID_NOT_APPROVED',
+        `Admin must approve ${callerId.phoneE164} before outbound use.`
+      );
     }
     // Global phone number availability for all workspace users (no individual assignments).
 
-    const providerConn = db.providerConnections.find(
-      (p) => p.id === callerId.providerConnectionId && p.workspaceId === input.workspaceId
-    );
-    if (!providerConn || !providerConn.enabled) {
+    const [providerConnRow, contactRow] = await Promise.all([
+      tx.providerConnection.findFirst({
+        where: { id: callerId.providerConnectionId, workspaceId: input.workspaceId },
+      }),
+      input.contactId
+        ? tx.contact.findFirst({
+            where: { id: input.contactId, workspaceId: input.workspaceId, archived: false },
+          })
+        : Promise.resolve(null),
+    ]);
+
+    if (!providerConnRow || !providerConnRow.enabled) {
       throw createAppError(403, 'PROVIDER_DISABLED', `Telephony provider ${callerId.providerId} is disabled.`);
     }
+    const providerConn = mapProviderConnectionRow(providerConnRow);
 
-    let contact: Contact | undefined;
-    if (input.contactId) {
-      contact = db.contacts.find((c) => c.id === input.contactId && c.workspaceId === input.workspaceId && !c.archived);
-      if (!contact) throw createAppError(404, 'CONTACT_NOT_FOUND', 'Contact not found or archived.');
+    if (input.contactId && !contactRow) {
+      throw createAppError(404, 'CONTACT_NOT_FOUND', 'Contact not found or archived.');
     }
+    const contact = contactRow ? mapContactRow(contactRow) : undefined;
 
     const normalized = normalizePhoneE164(input.destinationRaw, contact?.country || callerId.country || 'US');
     if (!normalized.valid) {
@@ -151,9 +205,10 @@ async function authorizeAndReserveWithCredentials(
       );
     }
 
-    const suppressed = db.suppressionEntries.find(
-      (s) => s.workspaceId === input.workspaceId && s.phoneE164 === normalized.e164 && s.active
-    );
+    const suppressed = await tx.suppressionEntry.findFirst({
+      where: { workspaceId: input.workspaceId, phoneE164: normalized.e164, active: true },
+      select: { reason: true },
+    });
     if (suppressed) {
       throw createAppError(
         403,
@@ -174,14 +229,74 @@ async function authorizeAndReserveWithCredentials(
       throw createAppError(403, 'OUTSIDE_CALLING_HOURS', hoursCheck.reason || 'Outside permitted calling hours.');
     }
 
-    const windowMs = workspace.settings.recentlyContactedWindowHours * 3600_000;
-    const recentCall = db.calls.find(
-      (c) =>
-        c.workspaceId === input.workspaceId &&
-        c.direction === 'outbound' &&
-        c.destinationE164 === normalized.e164 &&
-        nowMs - new Date(c.startedAt).getTime() <= windowMs
-    );
+    const windowSince = new Date(nowMs - workspace.settings.recentlyContactedWindowHours * 3600_000);
+    const minAgo = new Date(nowMs - 60_000);
+    const hrAgo = new Date(nowMs - 3600_000);
+    const dayAgo = new Date(nowMs - 86400_000);
+    const monthAgo = new Date(nowMs - 30 * 86400_000);
+
+    const [
+      recentCall,
+      callsLastMin,
+      callsLastHr,
+      callsLastDay,
+      wsDaily,
+      wsMonthly,
+      usrDaily,
+      usrMonthly,
+      activeReservationRows,
+      policyRows,
+    ] = await Promise.all([
+      tx.call.findFirst({
+        where: {
+          workspaceId: input.workspaceId,
+          direction: 'outbound',
+          destinationE164: normalized.e164,
+          startedAt: { gte: windowSince },
+        },
+        orderBy: { startedAt: 'desc' },
+        select: { startedAt: true },
+      }),
+      tx.call.count({
+        where: {
+          workspaceId: input.workspaceId,
+          userId: user.id,
+          direction: 'outbound',
+          startedAt: { gte: minAgo },
+        },
+      }),
+      tx.call.count({
+        where: {
+          workspaceId: input.workspaceId,
+          userId: user.id,
+          direction: 'outbound',
+          startedAt: { gte: hrAgo },
+        },
+      }),
+      tx.call.count({
+        where: {
+          workspaceId: input.workspaceId,
+          userId: user.id,
+          direction: 'outbound',
+          startedAt: { gte: dayAgo },
+        },
+      }),
+      computeSpendUsdFromTx(tx, workspace.id, null, dayAgo),
+      computeSpendUsdFromTx(tx, workspace.id, null, monthAgo),
+      computeSpendUsdFromTx(tx, workspace.id, user.id, dayAgo),
+      computeSpendUsdFromTx(tx, workspace.id, user.id, monthAgo),
+      tx.reservation.findMany({
+        where: { workspaceId: workspace.id, state: { in: UNRELEASED_STATES_ARRAY } },
+        select: { id: true, userId: true, callerIdId: true, destinationE164: true, contactId: true },
+      }),
+      tx.recordingPolicy.findMany({
+        where: {
+          workspaceId: workspace.id,
+          jurisdiction: { in: [normalized.jurisdiction, 'DEFAULT'] },
+        },
+      }),
+    ]);
+
     const recentlyContactedWarning = Boolean(recentCall);
     if (recentlyContactedWarning && workspace.settings.recentlyContactedCooldownEnforced) {
       throw createAppError(
@@ -191,32 +306,30 @@ async function authorizeAndReserveWithCredentials(
       );
     }
 
-    const userOutboundCalls = db.calls.filter(
-      (c) => c.workspaceId === input.workspaceId && c.userId === user.id && c.direction === 'outbound'
-    );
-    const callsLastMin = userOutboundCalls.filter((c) => nowMs - new Date(c.startedAt).getTime() <= 60_000).length;
-    const callsLastHr = userOutboundCalls.filter((c) => nowMs - new Date(c.startedAt).getTime() <= 3600_000).length;
-    const callsLastDay = userOutboundCalls.filter((c) => nowMs - new Date(c.startedAt).getTime() <= 86400_000).length;
-
     if (callsLastMin >= workspace.settings.callsPerMinuteLimit) {
-      throw createAppError(429, 'RATE_LIMIT_MINUTE', `Calls per minute limit (${workspace.settings.callsPerMinuteLimit}) reached.`);
+      throw createAppError(
+        429,
+        'RATE_LIMIT_MINUTE',
+        `Calls per minute limit (${workspace.settings.callsPerMinuteLimit}) reached.`
+      );
     }
     if (callsLastHr >= workspace.settings.callsPerHourLimit) {
-      throw createAppError(429, 'RATE_LIMIT_HOUR', `Calls per hour limit (${workspace.settings.callsPerHourLimit}) reached.`);
+      throw createAppError(
+        429,
+        'RATE_LIMIT_HOUR',
+        `Calls per hour limit (${workspace.settings.callsPerHourLimit}) reached.`
+      );
     }
     if (callsLastDay >= workspace.settings.callsPerDayLimit) {
-      throw createAppError(429, 'RATE_LIMIT_DAY', `Calls per day limit (${workspace.settings.callsPerDayLimit}) reached.`);
+      throw createAppError(
+        429,
+        'RATE_LIMIT_DAY',
+        `Calls per day limit (${workspace.settings.callsPerDayLimit}) reached.`
+      );
     }
 
     const maxDurationSec = workspace.settings.maxCallDurationSeconds;
     const estimatedHoldUsd = Number(((maxDurationSec / 60) * rateInfo.ratePerMinuteUsd).toFixed(4));
-    const dayAgoMs = nowMs - 86400_000;
-    const monthAgoMs = nowMs - 30 * 86400_000;
-
-    const wsDaily = computeSpendUsd(db, workspace.id, null, dayAgoMs);
-    const wsMonthly = computeSpendUsd(db, workspace.id, null, monthAgoMs);
-    const usrDaily = computeSpendUsd(db, workspace.id, user.id, dayAgoMs);
-    const usrMonthly = computeSpendUsd(db, workspace.id, user.id, monthAgoMs);
 
     if (wsDaily + estimatedHoldUsd > workspace.settings.workspaceDailySpendCapUsd) {
       throw createAppError(
@@ -226,7 +339,11 @@ async function authorizeAndReserveWithCredentials(
       );
     }
     if (wsMonthly + estimatedHoldUsd > workspace.settings.workspaceMonthlySpendCapUsd) {
-      throw createAppError(402, 'WORKSPACE_MONTHLY_SPEND_CAP', `Workspace monthly spending cap ($${workspace.settings.workspaceMonthlySpendCapUsd.toFixed(2)}) would be exceeded.`);
+      throw createAppError(
+        402,
+        'WORKSPACE_MONTHLY_SPEND_CAP',
+        `Workspace monthly spending cap ($${workspace.settings.workspaceMonthlySpendCapUsd.toFixed(2)}) would be exceeded.`
+      );
     }
     if (usrDaily + estimatedHoldUsd > workspace.settings.userDailySpendCapUsd) {
       throw createAppError(
@@ -236,13 +353,20 @@ async function authorizeAndReserveWithCredentials(
       );
     }
     if (usrMonthly + estimatedHoldUsd > workspace.settings.userMonthlySpendCapUsd) {
-      throw createAppError(402, 'USER_MONTHLY_SPEND_CAP', `Your monthly spending cap ($${workspace.settings.userMonthlySpendCapUsd.toFixed(2)}) would be exceeded.`);
+      throw createAppError(
+        402,
+        'USER_MONTHLY_SPEND_CAP',
+        `Your monthly spending cap ($${workspace.settings.userMonthlySpendCapUsd.toFixed(2)}) would be exceeded.`
+      );
     }
 
     if (wsDaily + estimatedHoldUsd >= workspace.settings.workspaceDailySpendCapUsd * 0.85) {
-      const wsAdmin = db.users.find((u) => u.workspaceId === workspace.id && u.role === 'ADMIN' && u.status === 'ACTIVE');
+      const wsAdmin = await tx.user.findFirst({
+        where: { workspaceId: workspace.id, role: 'ADMIN', status: 'ACTIVE', deletedAt: null },
+        select: { id: true },
+      });
       if (wsAdmin) {
-        persistAndEmitNotification(db, {
+        await createAndEmitNotification(tx, {
           workspaceId: workspace.id,
           userId: wsAdmin.id,
           event: 'SpendingLimitReached',
@@ -255,55 +379,74 @@ async function authorizeAndReserveWithCredentials(
       }
     }
 
-    const activeReservations = db.reservations.filter(
-      (r) => r.workspaceId === workspace.id && UNRELEASED_RESERVATION_STATES.has(r.state)
-    );
-
-    if (activeReservations.find((r) => r.userId === user.id)) {
+    if (activeReservationRows.find((r) => r.userId === user.id)) {
       throw createAppError(409, 'USER_ALREADY_ON_CALL', 'You already have an active or reserved outbound call.');
     }
-    if (activeReservations.find((r) => r.callerIdId === callerId.id)) {
-      throw createAppError(409, 'CALLER_ID_BUSY', `Caller ID ${callerId.phoneE164} is currently BUSY on another call. Choose a different caller ID.`);
+    if (activeReservationRows.find((r) => r.callerIdId === callerId.id)) {
+      throw createAppError(
+        409,
+        'CALLER_ID_BUSY',
+        `Caller ID ${callerId.phoneE164} is currently BUSY on another call. Choose a different caller ID.`
+      );
     }
-    if (activeReservations.find((r) => r.destinationE164 === normalized.e164)) {
-      throw createAppError(409, 'DESTINATION_BUSY', `Another salesperson is already calling ${normalized.e164}. Duplicate concurrent dialing is blocked.`);
+    if (activeReservationRows.find((r) => r.destinationE164 === normalized.e164)) {
+      throw createAppError(
+        409,
+        'DESTINATION_BUSY',
+        `Another salesperson is already calling ${normalized.e164}. Duplicate concurrent dialing is blocked.`
+      );
     }
-    if (contact && activeReservations.find((r) => r.contactId === contact.id)) {
-      throw createAppError(409, 'CONTACT_BUSY', `Contact ${contact.name} is already reserved on another outbound call.`);
+    if (contact && activeReservationRows.find((r) => r.contactId === contact.id)) {
+      throw createAppError(
+        409,
+        'CONTACT_BUSY',
+        `Contact ${contact.name} is already reserved on another outbound call.`
+      );
     }
 
     const ttlSeconds = Math.min(60, Math.max(30, input.reservationTtlSeconds ?? 60));
-    const reservation: Reservation = {
-      id: `res_${crypto.randomUUID().slice(0, 12)}`,
-      workspaceId: workspace.id,
-      userId: user.id,
-      callerIdId: callerId.id,
-      providerConnectionId: providerConn.id,
-      providerId: callerId.providerId,
-      contactId: contact?.id ?? null,
-      destinationE164: normalized.e164,
-      destinationCountry: normalized.country,
-      state: 'reserved',
-      estimatedRatePerMinuteUsd: rateInfo.ratePerMinuteUsd,
-      maxDurationSeconds: maxDurationSec,
-      heldAmountUsd: estimatedHoldUsd,
-      actualCostUsd: null,
-      providerCallId: null,
-      callId: null,
-      expiresAt: new Date(nowMs + ttlSeconds * 1000).toISOString(),
-      initiatingAt: null,
-      activatedAt: null,
-      releasedAt: null,
-      releaseReason: null,
-      createdAt: now.toISOString(),
-      updatedAt: now.toISOString(),
-    };
+    const expiresAt = new Date(nowMs + ttlSeconds * 1000);
+    const reservationRow = await tx.reservation.create({
+      data: {
+        id: `res_${crypto.randomUUID().slice(0, 12)}`,
+        workspaceId: workspace.id,
+        userId: user.id,
+        callerIdId: callerId.id,
+        providerConnectionId: providerConn.id,
+        providerId: callerId.providerId,
+        contactId: contact?.id ?? null,
+        destinationE164: normalized.e164,
+        destinationCountry: normalized.country,
+        state: 'reserved',
+        estimatedRatePerMinuteUsd: rateInfo.ratePerMinuteUsd,
+        maxDurationSeconds: maxDurationSec,
+        heldAmountUsd: estimatedHoldUsd,
+        actualCostUsd: null,
+        providerCallId: null,
+        callId: null,
+        expiresAt,
+        initiatingAt: null,
+        activatedAt: null,
+        releasedAt: null,
+        releaseReason: null,
+        createdAt: now,
+        updatedAt: now,
+      },
+    });
+    const reservation = mapReservationRow(reservationRow);
 
-    db.reservations.push(reservation);
-
-    const policy =
-      db.recordingPolicies.find((p) => p.workspaceId === workspace.id && p.jurisdiction === normalized.jurisdiction) ||
-      db.recordingPolicies.find((p) => p.workspaceId === workspace.id && p.jurisdiction === 'DEFAULT')!;
+    const policyRow =
+      policyRows.find((p) => p.jurisdiction === normalized.jurisdiction) ||
+      policyRows.find((p) => p.jurisdiction === 'DEFAULT');
+    const policy = policyRow
+      ? mapRecordingPolicyRow(policyRow)
+      : {
+          enabled: false,
+          consentMethod: 'disabled' as const,
+          jurisdiction: 'DEFAULT',
+          version: 1,
+          announcementText: '',
+        };
 
     broadcastDomainEvent({
       event: 'CallerIDReserved',
@@ -326,7 +469,7 @@ async function authorizeAndReserveWithCredentials(
         destinationTimezone: destTz,
         jurisdiction: normalized.jurisdiction,
         recentlyContactedWarning,
-        recentlyContactedAt: recentCall?.startedAt ?? null,
+        recentlyContactedAt: recentCall ? recentCall.startedAt.toISOString() : null,
         recordingPolicy: {
           enabled: policy.enabled && policy.consentMethod !== 'disabled',
           method: policy.consentMethod,
@@ -362,19 +505,21 @@ export async function initiateCallFromReservation(
     webhookBaseUrl: string;
   }
 ): Promise<{ call: CallRecord; reservation: Reservation }> {
-  const prep = await store.withTransaction((db) => {
-    const reservation = db.reservations.find(
-      (r) => r.id === input.reservationId && r.workspaceId === input.workspaceId
-    );
-    if (!reservation) throw createAppError(404, 'RESERVATION_NOT_FOUND', 'Reservation not found.');
+  const prep = await store.withWorkspaceLock(`workspace:${input.workspaceId}`, async (tx) => {
+    const reservationRow = await tx.reservation.findFirst({
+      where: { id: input.reservationId, workspaceId: input.workspaceId },
+    });
+    if (!reservationRow) throw createAppError(404, 'RESERVATION_NOT_FOUND', 'Reservation not found.');
+    const reservation = mapReservationRow(reservationRow);
     if (reservation.userId !== input.userId) {
       throw createAppError(403, 'RESERVATION_FORBIDDEN', 'You do not own this call reservation.');
     }
 
     if (input.tamperedDestinationE164 && input.tamperedDestinationE164 !== reservation.destinationE164) {
-      appendAudit(db, {
+      const actorRow = await tx.user.findUnique({ where: { id: input.userId } });
+      await createAuditLog(tx, {
         workspaceId: input.workspaceId,
-        actor: db.users.find((u) => u.id === input.userId) ?? null,
+        actor: actorRow ? mapUserRow(actorRow) : null,
         action: 'security.tampered_call_request_blocked',
         resourceType: 'reservation',
         resourceId: reservation.id,
@@ -384,12 +529,17 @@ export async function initiateCallFromReservation(
           attempted: input.tamperedDestinationE164,
         },
       });
-      throw createAppError(400, 'TAMPERED_DESTINATION_REJECTED', 'Destination cannot be changed after authorization. Request rejected.');
+      throw createAppError(
+        400,
+        'TAMPERED_DESTINATION_REJECTED',
+        'Destination cannot be changed after authorization. Request rejected.'
+      );
     }
     if (input.tamperedCallerIdId && input.tamperedCallerIdId !== reservation.callerIdId) {
-      appendAudit(db, {
+      const actorRow = await tx.user.findUnique({ where: { id: input.userId } });
+      await createAuditLog(tx, {
         workspaceId: input.workspaceId,
-        actor: db.users.find((u) => u.id === input.userId) ?? null,
+        actor: actorRow ? mapUserRow(actorRow) : null,
         action: 'security.tampered_call_request_blocked',
         resourceType: 'reservation',
         resourceId: reservation.id,
@@ -399,29 +549,77 @@ export async function initiateCallFromReservation(
           attempted: input.tamperedCallerIdId,
         },
       });
-      throw createAppError(400, 'TAMPERED_CALLER_ID_REJECTED', 'Caller ID cannot be changed after authorization. Request rejected.');
+      throw createAppError(
+        400,
+        'TAMPERED_CALLER_ID_REJECTED',
+        'Caller ID cannot be changed after authorization. Request rejected.'
+      );
     }
 
     if (reservation.state !== 'reserved') {
-      throw createAppError(409, 'RESERVATION_INVALID_STATE', `Reservation is in state "${reservation.state}" and cannot be initiated again.`);
+      throw createAppError(
+        409,
+        'RESERVATION_INVALID_STATE',
+        `Reservation is in state "${reservation.state}" and cannot be initiated again.`
+      );
     }
 
     if (new Date(reservation.expiresAt).getTime() <= Date.now()) {
-      reservation.state = 'expired';
-      reservation.releasedAt = new Date().toISOString();
-      reservation.releaseReason = 'expired_before_initiation';
-      reservation.updatedAt = new Date().toISOString();
-      throw createAppError(409, 'RESERVATION_EXPIRED', 'Call authorization reservation expired. No provider call was placed. Request new authorization.');
+      const now = new Date();
+      await tx.reservation.update({
+        where: { id: reservation.id },
+        data: {
+          state: 'expired',
+          releasedAt: now,
+          releaseReason: 'expired_before_initiation',
+          updatedAt: now,
+        },
+      });
+      throw createAppError(
+        409,
+        'RESERVATION_EXPIRED',
+        'Call authorization reservation expired. No provider call was placed. Request new authorization.'
+      );
     }
 
-    const user = db.users.find((u) => u.id === input.userId)!;
-    const callerId = db.callerIds.find((c) => c.id === reservation.callerIdId)!;
-    const providerConn = db.providerConnections.find((p) => p.id === reservation.providerConnectionId)!;
-    const contact = reservation.contactId ? db.contacts.find((c) => c.id === reservation.contactId) : undefined;
     const normalized = normalizePhoneE164(reservation.destinationE164, reservation.destinationCountry);
-    const policy =
-      db.recordingPolicies.find((p) => p.workspaceId === reservation.workspaceId && p.jurisdiction === normalized.jurisdiction) ||
-      db.recordingPolicies.find((p) => p.workspaceId === reservation.workspaceId && p.jurisdiction === 'DEFAULT')!;
+    const [userRow, callerIdRow, providerConnRow, contactRow, policyRows] = await Promise.all([
+      tx.user.findUnique({ where: { id: input.userId } }),
+      tx.callerIdNumber.findUnique({ where: { id: reservation.callerIdId } }),
+      tx.providerConnection.findUnique({ where: { id: reservation.providerConnectionId } }),
+      reservation.contactId ? tx.contact.findUnique({ where: { id: reservation.contactId } }) : Promise.resolve(null),
+      tx.recordingPolicy.findMany({
+        where: {
+          workspaceId: reservation.workspaceId,
+          jurisdiction: { in: [normalized.jurisdiction, 'DEFAULT'] },
+        },
+      }),
+    ]);
+
+    if (!userRow || !callerIdRow || !providerConnRow) {
+      throw createAppError(404, 'RESERVATION_TARGET_MISSING', 'Associated user, caller ID, or provider missing.');
+    }
+    const user = mapUserRow(userRow);
+    const callerId = mapCallerIdRow(callerIdRow);
+    const providerConn = mapProviderConnectionRow(providerConnRow);
+    const contact = contactRow ? mapContactRow(contactRow) : undefined;
+    const policyRow =
+      policyRows.find((p) => p.jurisdiction === normalized.jurisdiction) ||
+      policyRows.find((p) => p.jurisdiction === 'DEFAULT');
+    const policy = policyRow
+      ? mapRecordingPolicyRow(policyRow)
+      : {
+          id: '',
+          workspaceId: reservation.workspaceId,
+          jurisdiction: 'DEFAULT',
+          label: 'Default',
+          version: 1,
+          consentMethod: 'disabled' as const,
+          announcementText: '',
+          enabled: false,
+          legalApprovalNote: '',
+          updatedAt: new Date().toISOString(),
+        };
 
     const policyAllowsRecording = policy.enabled && policy.consentMethod !== 'disabled';
     const wantsRecording = Boolean(input.recordingRequested && policyAllowsRecording);
@@ -449,108 +647,123 @@ export async function initiateCallFromReservation(
       }
     }
 
-    const nowIso = new Date().toISOString();
-    reservation.state = 'initiating';
-    reservation.initiatingAt = nowIso;
-    reservation.updatedAt = nowIso;
-
+    const now = new Date();
+    const nowIso = now.toISOString();
     const callId = `call_${crypto.randomUUID().slice(0, 10)}`;
-    reservation.callId = callId;
 
-    const categorySnapshot = contact?.categoryId
-      ? db.categories.find((c) => c.id === contact.categoryId)?.name ?? contact.categoryNameSnapshot ?? null
+    const categoryRow = contact?.categoryId
+      ? await tx.category.findUnique({ where: { id: contact.categoryId }, select: { name: true } })
       : null;
+    const categorySnapshot = categoryRow?.name ?? contact?.categoryNameSnapshot ?? null;
 
-    const call: CallRecord = {
-      id: callId,
-      workspaceId: reservation.workspaceId,
-      reservationId: reservation.id,
-      direction: 'outbound',
-      userId: user.id,
-      userName: user.name,
-      userNameSnapshot: user.name,
-      contactId: contact?.id ?? null,
-      contactName: contact?.name ?? reservation.destinationE164,
-      contactNameSnapshot: contact?.name ?? reservation.destinationE164,
-      companyName: contact?.company ?? '',
-      companyNameSnapshot: contact?.company ?? '',
-      categoryId: contact?.categoryId ?? null,
-      categoryNameSnapshot: categorySnapshot,
-      callerIdId: callerId.id,
-      callerIdE164: callerId.phoneE164,
-      providerId: callerId.providerId,
-      providerConnectionId: providerConn.id,
-      providerCallId: null,
-      destinationE164: reservation.destinationE164,
-      destinationCountry: reservation.destinationCountry,
-      status: 'initiating',
-      statusHistory: [{ status: 'initiating', source: 'backend', at: nowIso }],
-      startedAt: nowIso,
-      answeredAt: null,
-      endedAt: null,
-      durationSeconds: 0,
-      outcome: null,
-      privateNotes: '',
-      estimatedRatePerMinuteUsd: reservation.estimatedRatePerMinuteUsd,
-      heldAmountUsd: reservation.heldAmountUsd,
-      actualCostUsd: null,
-      billedReconciled: false,
-      recording: shouldRecordNow
-        ? {
-            id: `rec_${crypto.randomUUID().slice(0, 8)}`,
-            providerRecordingId: null,
-            controlId: `ctrl_${crypto.randomUUID().slice(0, 8)}`,
-            status: 'recording',
-            durationSeconds: 0,
-            format: 'webm',
-            channels: 'mono',
-            hasRealAudio: false,
-            startedAt: nowIso,
-            segments: [],
-            events: [{ type: 'start', at: nowIso, detail: 'Recording started with call' }],
-            retentionExpiresAt: new Date(Date.now() + 90 * 86400_000).toISOString(),
-            createdAt: nowIso,
-            stoppedConfirmedAt: null,
-            deletedAt: null,
-          }
-        : {
-            id: `rec_${crypto.randomUUID().slice(0, 8)}`,
-            providerRecordingId: null,
-            controlId: null,
-            status: consentStatus === 'pending' ? 'awaiting_consent' : 'disabled',
-            durationSeconds: 0,
-            format: 'webm',
-            channels: 'mono',
-            hasRealAudio: false,
-            startedAt: null,
-            segments: [],
-            events: [],
-            retentionExpiresAt: new Date(Date.now() + 90 * 86400_000).toISOString(),
-            createdAt: nowIso,
-            stoppedConfirmedAt: null,
-            deletedAt: null,
-          },
-      consent: {
-        id: `con_${crypto.randomUUID().slice(0, 8)}`,
-        jurisdiction: policy.jurisdiction,
-        policyVersion: policy.version,
-        method: policy.consentMethod,
-        announcementId: policy.announcementText ? `ann_${crypto.randomUUID().slice(0, 6)}` : null,
-        announcementPlayed: policyAllowsRecording,
-        announcementPlayedAt: policyAllowsRecording ? nowIso : null,
-        consentStatus,
-        consentAt: consentStatus === 'granted' || consentStatus === 'refused' ? nowIso : null,
-        confirmedBy: input.dtmfDigit ? `dtmf:${input.dtmfDigit}` : input.consentDecision === 'granted' ? user.name : null,
-        dtmfDigit: input.dtmfDigit ?? null,
-        recordingStartedAt: shouldRecordNow ? nowIso : null,
-        recordingStoppedAt: null,
-      },
-      deletedAt: null,
-      createdAt: nowIso,
-      updatedAt: nowIso,
+    const recordingJson: CallRecord['recording'] = shouldRecordNow
+      ? {
+          id: `rec_${crypto.randomUUID().slice(0, 8)}`,
+          providerRecordingId: null,
+          controlId: `ctrl_${crypto.randomUUID().slice(0, 8)}`,
+          status: 'recording',
+          durationSeconds: 0,
+          format: 'webm',
+          channels: 'mono',
+          hasRealAudio: false,
+          startedAt: nowIso,
+          segments: [],
+          events: [{ type: 'start', at: nowIso, detail: 'Recording started with call' }],
+          retentionExpiresAt: new Date(Date.now() + 90 * 86400_000).toISOString(),
+          createdAt: nowIso,
+          stoppedConfirmedAt: null,
+          deletedAt: null,
+        }
+      : {
+          id: `rec_${crypto.randomUUID().slice(0, 8)}`,
+          providerRecordingId: null,
+          controlId: null,
+          status: consentStatus === 'pending' ? 'awaiting_consent' : 'disabled',
+          durationSeconds: 0,
+          format: 'webm',
+          channels: 'mono',
+          hasRealAudio: false,
+          startedAt: null,
+          segments: [],
+          events: [],
+          retentionExpiresAt: new Date(Date.now() + 90 * 86400_000).toISOString(),
+          createdAt: nowIso,
+          stoppedConfirmedAt: null,
+          deletedAt: null,
+        };
+
+    const consentJson: CallRecord['consent'] = {
+      id: `con_${crypto.randomUUID().slice(0, 8)}`,
+      jurisdiction: policy.jurisdiction,
+      policyVersion: policy.version,
+      method: policy.consentMethod,
+      announcementId: policy.announcementText ? `ann_${crypto.randomUUID().slice(0, 6)}` : null,
+      announcementPlayed: policyAllowsRecording,
+      announcementPlayedAt: policyAllowsRecording ? nowIso : null,
+      consentStatus,
+      consentAt: consentStatus === 'granted' || consentStatus === 'refused' ? nowIso : null,
+      confirmedBy: input.dtmfDigit
+        ? `dtmf:${input.dtmfDigit}`
+        : input.consentDecision === 'granted'
+        ? user.name
+        : null,
+      dtmfDigit: input.dtmfDigit ?? null,
+      recordingStartedAt: shouldRecordNow ? nowIso : null,
+      recordingStoppedAt: null,
     };
 
-    db.calls.unshift(call);
+    const updatedResRow = await tx.reservation.update({
+      where: { id: reservation.id },
+      data: {
+        state: 'initiating',
+        initiatingAt: now,
+        callId,
+        updatedAt: now,
+      },
+    });
+
+    const createdCallRow = await tx.call.create({
+      data: {
+        id: callId,
+        workspaceId: reservation.workspaceId,
+        reservationId: reservation.id,
+        direction: 'outbound',
+        userId: user.id,
+        userName: user.name,
+        userNameSnapshot: user.name,
+        contactId: contact?.id ?? null,
+        contactName: contact?.name ?? reservation.destinationE164,
+        contactNameSnapshot: contact?.name ?? reservation.destinationE164,
+        companyName: contact?.company ?? '',
+        companyNameSnapshot: contact?.company ?? '',
+        categoryId: contact?.categoryId ?? null,
+        categoryNameSnapshot: categorySnapshot,
+        callerIdId: callerId.id,
+        callerIdE164: callerId.phoneE164,
+        providerId: callerId.providerId,
+        providerConnectionId: providerConn.id,
+        providerCallId: null,
+        destinationE164: reservation.destinationE164,
+        destinationCountry: reservation.destinationCountry,
+        status: 'initiating',
+        statusHistoryJson: asJson([{ status: 'initiating', source: 'backend', at: nowIso }]),
+        startedAt: now,
+        answeredAt: null,
+        endedAt: null,
+        durationSeconds: 0,
+        outcome: null,
+        privateNotes: '',
+        estimatedRatePerMinuteUsd: reservation.estimatedRatePerMinuteUsd,
+        heldAmountUsd: reservation.heldAmountUsd,
+        actualCostUsd: null,
+        billedReconciled: false,
+        recordingJson: asNullableJson(recordingJson),
+        consentJson: asNullableJson(consentJson),
+        deletedAt: null,
+        createdAt: now,
+        updatedAt: now,
+      },
+    });
 
     let creds: Record<string, string> | null = null;
     if (providerConn.encryptedCredentials) {
@@ -561,7 +774,14 @@ export async function initiateCallFromReservation(
       }
     }
 
-    return { reservation, call, callerId, providerConn, creds, shouldRecordNow, policy };
+    return {
+      reservation: mapReservationRow(updatedResRow),
+      call: mapCallRow(createdCallRow),
+      callerId,
+      creds,
+      shouldRecordNow,
+      policy,
+    };
   });
 
   const adapter = getProviderAdapter(prep.callerId.providerId);
@@ -576,65 +796,125 @@ export async function initiateCallFromReservation(
     credentials: prep.creds,
   });
 
-  return store.withTransaction((db) => {
-    const res = db.reservations.find((r) => r.id === prep.reservation.id)!;
-    const call = db.calls.find((c) => c.id === prep.call.id)!;
-    const nowIso = new Date().toISOString();
+  return store.withDbTransaction(async (tx) => {
+    const [resRow, callRow] = await Promise.all([
+      tx.reservation.findUnique({ where: { id: prep.reservation.id } }),
+      tx.call.findUnique({ where: { id: prep.call.id } }),
+    ]);
+    if (!resRow || !callRow) {
+      throw createAppError(404, 'CALL_NOT_FOUND', 'Call or reservation missing during confirmation.');
+    }
+    const currentCall = mapCallRow(callRow);
+    const now = new Date();
+    const nowIso = now.toISOString();
 
     if (providerResult.accepted) {
-      res.state = 'active';
-      res.activatedAt = nowIso;
-      res.providerCallId = providerResult.providerCallId ?? null;
-      res.updatedAt = nowIso;
-
-      call.status = providerResult.status === 'ringing' ? 'ringing' : 'initiating';
-      call.providerCallId = providerResult.providerCallId ?? null;
-      call.statusHistory.push({
-        status: call.status,
-        source: 'backend',
-        detail: `Provider ${prep.callerId.providerId} confirmed live call initiation`,
-        at: nowIso,
-      });
-      if (call.recording && providerResult.controlId) {
-        call.recording.controlId = providerResult.controlId;
-      }
-
+      const updatedRes = mapReservationRow(
+        await tx.reservation.update({
+          where: { id: resRow.id },
+          data: {
+            state: 'active',
+            activatedAt: now,
+            providerCallId: providerResult.providerCallId ?? null,
+            updatedAt: now,
+          },
+        })
+      );
+      const nextStatus = providerResult.status === 'ringing' ? 'ringing' : 'initiating';
+      const nextHistory = [
+        ...currentCall.statusHistory,
+        {
+          status: nextStatus,
+          source: 'backend' as const,
+          detail: `Provider ${prep.callerId.providerId} confirmed live call initiation`,
+          at: nowIso,
+        },
+      ];
+      const nextRecording = currentCall.recording
+        ? {
+            ...currentCall.recording,
+            controlId: providerResult.controlId ?? currentCall.recording.controlId,
+          }
+        : null;
+      const updatedCall = mapCallRow(
+        await tx.call.update({
+          where: { id: callRow.id },
+          data: {
+            status: nextStatus,
+            providerCallId: providerResult.providerCallId ?? null,
+            statusHistoryJson: asJson(nextHistory),
+            recordingJson: asNullableJson(nextRecording),
+            updatedAt: now,
+          },
+        })
+      );
       broadcastDomainEvent({
         event: 'CallStarted',
-        workspaceId: res.workspaceId,
-        userId: res.userId,
-        payload: { call },
+        workspaceId: updatedRes.workspaceId,
+        userId: updatedRes.userId,
+        payload: { call: updatedCall },
       });
+      return { call: updatedCall, reservation: updatedRes };
     } else if (providerResult.status === 'uncertain') {
-      res.state = 'uncertain';
-      res.updatedAt = nowIso;
-      call.statusHistory.push({ status: 'uncertain', source: 'backend', detail: providerResult.errorMessage, at: nowIso });
+      const updatedRes = mapReservationRow(
+        await tx.reservation.update({
+          where: { id: resRow.id },
+          data: { state: 'uncertain', updatedAt: now },
+        })
+      );
+      const nextHistory = [
+        ...currentCall.statusHistory,
+        { status: 'uncertain', source: 'backend' as const, detail: providerResult.errorMessage, at: nowIso },
+      ];
+      const updatedCall = mapCallRow(
+        await tx.call.update({
+          where: { id: callRow.id },
+          data: { statusHistoryJson: asJson(nextHistory), updatedAt: now },
+        })
+      );
+      return { call: updatedCall, reservation: updatedRes };
     } else {
-      res.state = 'released';
-      res.releasedAt = nowIso;
-      res.releaseReason = providerResult.errorCode || 'provider_rejected';
-      res.actualCostUsd = 0;
-      res.updatedAt = nowIso;
-
-      call.status = 'failed';
-      call.endedAt = nowIso;
-      call.actualCostUsd = 0;
-      call.statusHistory.push({
-        status: 'failed',
-        source: 'backend',
-        detail: providerResult.errorMessage || 'Provider rejected call request',
-        at: nowIso,
-      });
-
+      const updatedRes = mapReservationRow(
+        await tx.reservation.update({
+          where: { id: resRow.id },
+          data: {
+            state: 'released',
+            releasedAt: now,
+            releaseReason: providerResult.errorCode || 'provider_rejected',
+            actualCostUsd: 0,
+            updatedAt: now,
+          },
+        })
+      );
+      const nextHistory = [
+        ...currentCall.statusHistory,
+        {
+          status: 'failed',
+          source: 'backend' as const,
+          detail: providerResult.errorMessage || 'Provider rejected call request',
+          at: nowIso,
+        },
+      ];
+      const updatedCall = mapCallRow(
+        await tx.call.update({
+          where: { id: callRow.id },
+          data: {
+            status: 'failed',
+            endedAt: now,
+            actualCostUsd: 0,
+            statusHistoryJson: asJson(nextHistory),
+            updatedAt: now,
+          },
+        })
+      );
       broadcastDomainEvent({
         event: 'CallerIDReleased',
-        workspaceId: res.workspaceId,
+        workspaceId: updatedRes.workspaceId,
         publicToWorkspace: true,
-        payload: { reservationId: res.id, callerIdId: res.callerIdId, state: 'released' },
+        payload: { reservationId: updatedRes.id, callerIdId: updatedRes.callerIdId, state: 'released' },
       });
+      return { call: updatedCall, reservation: updatedRes };
     }
-
-    return { call, reservation: res };
   });
 }
 
@@ -650,9 +930,12 @@ export async function completeCallAndLogOutcome(
     callbackDueAt?: string;
   }
 ): Promise<{ call: CallRecord; followUp: FollowUp | null; suppressed: boolean }> {
-  return store.withTransaction((db) => {
-    const call = db.calls.find((c) => c.id === input.callId && c.workspaceId === input.workspaceId && !c.deletedAt);
-    if (!call) throw createAppError(404, 'CALL_NOT_FOUND', 'Call not found.');
+  return store.withDbTransaction(async (tx) => {
+    const callRow = await tx.call.findFirst({
+      where: { id: input.callId, workspaceId: input.workspaceId, deletedAt: null },
+    });
+    if (!callRow) throw createAppError(404, 'CALL_NOT_FOUND', 'Call not found.');
+    const call = mapCallRow(callRow);
     if (input.user.role !== 'ADMIN' && call.userId !== input.user.id) {
       throw createAppError(404, 'CALL_NOT_FOUND', 'Call not found.');
     }
@@ -665,52 +948,73 @@ export async function completeCallAndLogOutcome(
         (call.durationSeconds || Math.round((now.getTime() - new Date(call.startedAt).getTime()) / 1000))
     );
 
-    call.durationSeconds = dur;
-    call.outcome = input.outcome;
-    if (input.privateNotes !== undefined) call.privateNotes = input.privateNotes;
-    if (!call.endedAt) call.endedAt = nowIso;
-    if (!TERMINAL_CALL_STATUSES.has(call.status)) {
-      call.status =
-        input.outcome === 'no_answer'
-          ? 'missed'
-          : input.outcome === 'voicemail'
-          ? 'voicemail'
-          : 'completed';
-    }
-    call.actualCostUsd = Number(((dur / 60) * call.estimatedRatePerMinuteUsd).toFixed(4));
-    call.billedReconciled = true;
-    call.updatedAt = nowIso;
-    call.statusHistory.push({
-      status: call.status,
-      source: 'backend',
-      detail: `Outcome logged: ${input.outcome}`,
-      at: nowIso,
-    });
+    const nextStatus = TERMINAL_CALL_STATUSES.has(call.status)
+      ? call.status
+      : input.outcome === 'no_answer'
+      ? 'missed'
+      : input.outcome === 'voicemail'
+      ? 'voicemail'
+      : 'completed';
+    const actualCostUsd = Number(((dur / 60) * call.estimatedRatePerMinuteUsd).toFixed(4));
+    const nextHistory = [
+      ...call.statusHistory,
+      {
+        status: nextStatus,
+        source: 'backend' as const,
+        detail: `Outcome logged: ${input.outcome}`,
+        at: nowIso,
+      },
+    ];
 
-    if (call.recording) {
-      const segDur = (call.recording.segments || []).reduce((acc, s) => acc + (s.durationSeconds || 0), 0);
-      if (call.recording.status === 'recording' || call.recording.status === 'paused') {
-        call.recording.status = 'completed';
-        call.recording.stoppedConfirmedAt = call.recording.stoppedConfirmedAt || nowIso;
-        call.recording.events = call.recording.events || [];
-        call.recording.events.push({ type: 'stop', at: nowIso, detail: 'Finalized on call completion' });
+    const nextRecording = call.recording ? { ...call.recording } : null;
+    if (nextRecording) {
+      const segDur = (nextRecording.segments || []).reduce((acc, s) => acc + (s.durationSeconds || 0), 0);
+      if (nextRecording.status === 'recording' || nextRecording.status === 'paused') {
+        nextRecording.status = 'completed';
+        nextRecording.stoppedConfirmedAt = nextRecording.stoppedConfirmedAt || nowIso;
+        nextRecording.events = [
+          ...(nextRecording.events || []),
+          { type: 'stop', at: nowIso, detail: 'Finalized on call completion' },
+        ];
       }
       if (segDur > 0) {
-        call.recording.durationSeconds = Math.max(call.recording.durationSeconds, Math.round(segDur));
-      } else if (call.recording.status === 'completed' && call.recording.durationSeconds === 0) {
-        call.recording.durationSeconds = Math.max(0, dur - 3);
+        nextRecording.durationSeconds = Math.max(nextRecording.durationSeconds, Math.round(segDur));
+      } else if (nextRecording.status === 'completed' && nextRecording.durationSeconds === 0) {
+        nextRecording.durationSeconds = Math.max(0, dur - 3);
       }
     }
 
-    if (call.reservationId) {
-      const res = db.reservations.find((r) => r.id === call.reservationId);
-      if (res && UNRELEASED_RESERVATION_STATES.has(res.state)) {
-        res.state = 'released';
-        res.actualCostUsd = call.actualCostUsd;
-        res.releasedAt = nowIso;
-        res.releaseReason = 'call_completed';
-        res.updatedAt = nowIso;
+    const updatedCall = mapCallRow(
+      await tx.call.update({
+        where: { id: call.id },
+        data: {
+          durationSeconds: dur,
+          outcome: input.outcome,
+          ...(input.privateNotes !== undefined ? { privateNotes: input.privateNotes } : {}),
+          endedAt: call.endedAt ? new Date(call.endedAt) : now,
+          status: nextStatus,
+          actualCostUsd,
+          billedReconciled: true,
+          statusHistoryJson: asJson(nextHistory),
+          recordingJson: asNullableJson(nextRecording),
+          updatedAt: now,
+        },
+      })
+    );
 
+    if (updatedCall.reservationId) {
+      const res = await tx.reservation.findUnique({ where: { id: updatedCall.reservationId } });
+      if (res && UNRELEASED_RESERVATION_STATES.has(res.state)) {
+        await tx.reservation.update({
+          where: { id: res.id },
+          data: {
+            state: 'released',
+            actualCostUsd,
+            releasedAt: now,
+            releaseReason: 'call_completed',
+            updatedAt: now,
+          },
+        });
         broadcastDomainEvent({
           event: 'CallerIDReleased',
           workspaceId: res.workspaceId,
@@ -720,126 +1024,135 @@ export async function completeCallAndLogOutcome(
       }
     }
 
-    const contact = call.contactId ? db.contacts.find((c) => c.id === call.contactId) : undefined;
-    if (contact) {
-      contact.lastContactedAt = nowIso;
-      if (input.outcome === 'meeting_booked') contact.stage = 'Meeting';
-      else if (input.outcome === 'talked_no_booking' || input.outcome === 'callback') contact.stage = 'Follow-up';
-      else if (
-        input.outcome === 'not_interested' ||
-        input.outcome === 'no_fit' ||
-        input.outcome === 'wrong_number' ||
-        input.outcome === 'asked_not_to_call'
-      ) {
-        contact.stage = 'Closed';
-      } else if (contact.stage === 'New') {
-        contact.stage = 'Contacted';
-      }
-      contact.updatedAt = nowIso;
+    if (updatedCall.contactId) {
+      const contact = await tx.contact.findUnique({ where: { id: updatedCall.contactId } });
+      if (contact) {
+        let nextStage = contact.stage;
+        if (input.outcome === 'meeting_booked') nextStage = 'Meeting';
+        else if (input.outcome === 'talked_no_booking' || input.outcome === 'callback') nextStage = 'Follow-up';
+        else if (
+          input.outcome === 'not_interested' ||
+          input.outcome === 'no_fit' ||
+          input.outcome === 'wrong_number' ||
+          input.outcome === 'asked_not_to_call'
+        ) {
+          nextStage = 'Closed';
+        } else if (contact.stage === 'New') {
+          nextStage = 'Contacted';
+        }
 
-      broadcastDomainEvent({
-        event: 'ContactUpdated',
-        workspaceId: call.workspaceId,
-        publicToWorkspace: true,
-        payload: { contactId: contact.id, lastContactedAt: nowIso, stage: contact.stage },
-      });
+        await tx.contact.update({
+          where: { id: contact.id },
+          data: { lastContactedAt: now, stage: nextStage, updatedAt: now },
+        });
+        broadcastDomainEvent({
+          event: 'ContactUpdated',
+          workspaceId: updatedCall.workspaceId,
+          publicToWorkspace: true,
+          payload: { contactId: contact.id, lastContactedAt: nowIso, stage: nextStage },
+        });
+      }
     }
 
     let followUp: FollowUp | null = null;
     let suppressed = false;
 
-    const scheduleFollowUp = (daysAhead: number, title: string, customIso?: string) => {
-      const dueAt = customIso || new Date(now.getTime() + daysAhead * 86400_000).toISOString();
-      const fu: FollowUp = {
-        id: `fu_${crypto.randomUUID().slice(0, 8)}`,
-        workspaceId: call.workspaceId,
-        userId: call.userId,
-        contactId: call.contactId,
-        contactName: call.contactName,
-        companyName: call.companyName,
-        phoneE164: call.destinationE164,
-        callId: call.id,
-        categoryId: call.categoryId,
-        categoryNameSnapshot: call.categoryNameSnapshot ?? null,
-        ownerNameSnapshot: call.userNameSnapshot || input.user.name,
-        title,
-        outcomeTrigger: input.outcome,
-        dueAt,
-        timezone: input.user.timezone || 'UTC',
-        status: 'pending',
-        notes: input.privateNotes ?? '',
-        completedAt: null,
-        createdAt: nowIso,
-        updatedAt: nowIso,
-      };
-      db.followUps.unshift(fu);
-      followUp = fu;
+    const scheduleFollowUp = async (daysAhead: number, title: string, customIso?: string) => {
+      const dueDate = customIso ? new Date(customIso) : new Date(now.getTime() + daysAhead * 86400_000);
+      const fuRow = await tx.followUp.create({
+        data: {
+          id: `fu_${crypto.randomUUID().slice(0, 8)}`,
+          workspaceId: updatedCall.workspaceId,
+          userId: updatedCall.userId,
+          contactId: updatedCall.contactId,
+          contactName: updatedCall.contactName,
+          companyName: updatedCall.companyName,
+          phoneE164: updatedCall.destinationE164,
+          callId: updatedCall.id,
+          categoryId: updatedCall.categoryId,
+          categoryNameSnapshot: updatedCall.categoryNameSnapshot ?? null,
+          ownerNameSnapshot: updatedCall.userNameSnapshot || input.user.name,
+          title,
+          outcomeTrigger: input.outcome,
+          dueAt: dueDate,
+          timezone: input.user.timezone || 'UTC',
+          status: 'pending',
+          notes: input.privateNotes ?? '',
+          completedAt: null,
+          createdAt: now,
+          updatedAt: now,
+        },
+      });
+      followUp = mapFollowUpRow(fuRow);
       broadcastDomainEvent({
         event: 'FollowUpCreated',
-        workspaceId: call.workspaceId,
-        userId: call.userId,
-        payload: { followUp: fu },
+        workspaceId: updatedCall.workspaceId,
+        userId: updatedCall.userId,
+        payload: { followUp },
       });
     };
 
     switch (input.outcome) {
       case 'no_answer':
-        scheduleFollowUp(2, `Retry call: ${call.contactName} (No answer)`);
+        await scheduleFollowUp(2, `Retry call: ${updatedCall.contactName} (No answer)`);
         break;
       case 'voicemail':
-        scheduleFollowUp(2, `Follow up voicemail: ${call.contactName}`);
+        await scheduleFollowUp(2, `Follow up voicemail: ${updatedCall.contactName}`);
         break;
       case 'gatekeeper':
-        scheduleFollowUp(3, `Bypass gatekeeper retry: ${call.contactName}`);
+        await scheduleFollowUp(3, `Bypass gatekeeper retry: ${updatedCall.contactName}`);
         break;
       case 'talked_no_booking':
-        scheduleFollowUp(2, `Send recap & retry booking: ${call.contactName}`);
+        await scheduleFollowUp(2, `Send recap & retry booking: ${updatedCall.contactName}`);
         break;
       case 'callback':
-        scheduleFollowUp(1, `Scheduled callback: ${call.contactName}`, input.callbackDueAt);
+        await scheduleFollowUp(1, `Scheduled callback: ${updatedCall.contactName}`, input.callbackDueAt);
         break;
       case 'meeting_booked':
-        scheduleFollowUp(1, `Meeting booked reminder: ${call.contactName}`, input.callbackDueAt);
-        persistAndEmitNotification(db, {
-          workspaceId: call.workspaceId,
-          userId: call.userId,
+        await scheduleFollowUp(1, `Meeting booked reminder: ${updatedCall.contactName}`, input.callbackDueAt);
+        await createAndEmitNotification(tx, {
+          workspaceId: updatedCall.workspaceId,
+          userId: updatedCall.userId,
           event: 'MeetingBooked',
-          title: `Meeting booked with ${call.contactName}`,
-          message: `${call.companyName || call.destinationE164} moved to Meeting stage.`,
+          title: `Meeting booked with ${updatedCall.contactName}`,
+          message: `${updatedCall.companyName || updatedCall.destinationE164} moved to Meeting stage.`,
           severity: 'success',
           resourceType: 'call',
-          resourceId: call.id,
+          resourceId: updatedCall.id,
         });
         break;
       case 'asked_not_to_call': {
         suppressed = true;
-        const alreadySuppressed = db.suppressionEntries.some(
-          (s) => s.workspaceId === call.workspaceId && s.phoneE164 === call.destinationE164 && s.active
-        );
+        const alreadySuppressed = await tx.suppressionEntry.findFirst({
+          where: { workspaceId: updatedCall.workspaceId, phoneE164: updatedCall.destinationE164, active: true },
+          select: { id: true },
+        });
         if (!alreadySuppressed) {
-          db.suppressionEntries.unshift({
-            id: `sup_${crypto.randomUUID().slice(0, 8)}`,
-            workspaceId: call.workspaceId,
-            phoneE164: call.destinationE164,
-            reason: 'ASKED_NOT_TO_CALL',
-            note: 'Automatically added from call outcome "Asked not to call".',
-            addedByUserId: input.user.id,
-            addedByName: input.user.name,
-            externalLegalBlock: false,
-            active: true,
-            removedByUserId: null,
-            removedReason: null,
-            removedAt: null,
-            createdAt: nowIso,
+          await tx.suppressionEntry.create({
+            data: {
+              id: `sup_${crypto.randomUUID().slice(0, 8)}`,
+              workspaceId: updatedCall.workspaceId,
+              phoneE164: updatedCall.destinationE164,
+              reason: 'ASKED_NOT_TO_CALL',
+              note: 'Automatically added from call outcome "Asked not to call".',
+              addedByUserId: input.user.id,
+              addedByName: input.user.name,
+              externalLegalBlock: false,
+              active: true,
+              removedByUserId: null,
+              removedReason: null,
+              removedAt: null,
+              createdAt: now,
+            },
           });
         }
-        appendAudit(db, {
-          workspaceId: call.workspaceId,
+        await createAuditLog(tx, {
+          workspaceId: updatedCall.workspaceId,
           actor: input.user,
           action: 'suppression.auto_added_opt_out',
           resourceType: 'suppression',
-          resourceId: call.destinationE164,
-          metadata: { callId: call.id, reason: 'ASKED_NOT_TO_CALL' },
+          resourceId: updatedCall.destinationE164,
+          metadata: { callId: updatedCall.id, reason: 'ASKED_NOT_TO_CALL' },
         });
         break;
       }
@@ -851,12 +1164,12 @@ export async function completeCallAndLogOutcome(
 
     broadcastDomainEvent({
       event: 'CallCompleted',
-      workspaceId: call.workspaceId,
-      userId: call.userId,
-      payload: { call },
+      workspaceId: updatedCall.workspaceId,
+      userId: updatedCall.userId,
+      payload: { call: updatedCall },
     });
 
-    return { call, followUp, suppressed };
+    return { call: updatedCall, followUp, suppressed };
   });
 }
 
@@ -869,108 +1182,140 @@ export async function routeIncomingCall(
     providerId: ProviderId;
   }
 ) {
-  return store.withTransaction((db) => {
-    const ws = db.workspaces.find((w) => w.id === input.workspaceId);
-    if (!ws) throw createAppError(404, 'WORKSPACE_NOT_FOUND', 'Workspace not found.');
+  return store.withDbTransaction(async (tx) => {
+    const wsRow = await tx.workspace.findUnique({ where: { id: input.workspaceId } });
+    if (!wsRow) throw createAppError(404, 'WORKSPACE_NOT_FOUND', 'Workspace not found.');
+    const ws = mapWorkspaceRow(wsRow);
 
     const fromNorm = normalizePhoneE164(input.fromRaw, 'US');
-    const callerId = db.callerIds.find((c) => c.workspaceId === ws.id && c.phoneE164 === input.toCallerIdE164);
+    const lookupPhone = fromNorm.e164 || input.fromRaw;
 
-    const lastOutbound = db.calls
-      .filter(
-        (c) =>
-          c.workspaceId === ws.id &&
-          c.direction === 'outbound' &&
-          c.destinationE164 === (fromNorm.e164 || input.fromRaw) &&
-          (!callerId || c.callerIdId === callerId.id)
-      )
-      .sort((a, b) => new Date(b.startedAt).getTime() - new Date(a.startedAt).getTime())[0];
+    const callerId = await tx.callerIdNumber.findFirst({
+      where: { workspaceId: ws.id, phoneE164: input.toCallerIdE164 },
+    });
+
+    const lastOutbound = await tx.call.findFirst({
+      where: {
+        workspaceId: ws.id,
+        direction: 'outbound',
+        destinationE164: lookupPhone,
+        ...(callerId ? { callerIdId: callerId.id } : {}),
+      },
+      orderBy: { startedAt: 'desc' },
+      select: { userId: true, destinationE164: true, callerIdE164: true },
+    });
 
     let targetUser: User | undefined;
     let routingReason = '';
     if (lastOutbound) {
-      const candidate = db.users.find(
-        (u) => u.id === lastOutbound.userId && u.workspaceId === ws.id && u.status === 'ACTIVE' && !u.deletedAt
-      );
+      const candidate = await tx.user.findFirst({
+        where: { id: lastOutbound.userId, workspaceId: ws.id, status: 'ACTIVE', deletedAt: null },
+      });
       if (candidate) {
-        targetUser = candidate;
+        targetUser = mapUserRow(candidate);
         routingReason = `Matched most recent outbound call by ${candidate.name} to ${lastOutbound.destinationE164} from ${lastOutbound.callerIdE164}.`;
       }
     }
 
     if (!targetUser && ws.settings.incomingFallbackUserId) {
-      targetUser = db.users.find(
-        (u) => u.id === ws.settings.incomingFallbackUserId && u.workspaceId === ws.id && u.status === 'ACTIVE' && !u.deletedAt
-      );
-      if (targetUser) routingReason = `Routed to workspace fallback user (${targetUser.name}).`;
+      const fallback = await tx.user.findFirst({
+        where: {
+          id: ws.settings.incomingFallbackUserId,
+          workspaceId: ws.id,
+          status: 'ACTIVE',
+          deletedAt: null,
+        },
+      });
+      if (fallback) {
+        targetUser = mapUserRow(fallback);
+        routingReason = `Routed to workspace fallback user (${fallback.name}).`;
+      }
     }
 
     if (!targetUser) {
-      targetUser =
-        db.users.find((u) => u.id === ws.ownerUserId && u.status === 'ACTIVE') ||
-        db.users.find((u) => u.workspaceId === ws.id && u.role === 'ADMIN' && u.status === 'ACTIVE');
-      routingReason = targetUser
-        ? `No prior outbound rep matched; routed to default workspace Admin (${targetUser.name}).`
-        : 'No active recipient available; directed to voicemail.';
+      const owner = ws.ownerUserId
+        ? await tx.user.findFirst({
+            where: { id: ws.ownerUserId, status: 'ACTIVE', deletedAt: null },
+          })
+        : null;
+      const anyAdmin =
+        owner ??
+        (await tx.user.findFirst({
+          where: { workspaceId: ws.id, role: 'ADMIN', status: 'ACTIVE', deletedAt: null },
+        }));
+      if (anyAdmin) {
+        targetUser = mapUserRow(anyAdmin);
+        routingReason = `No prior outbound rep matched; routed to default workspace Admin (${anyAdmin.name}).`;
+      } else {
+        routingReason = 'No active recipient available; directed to voicemail.';
+      }
     }
 
-    if (!targetUser) throw createAppError(404, 'NO_ROUTING_TARGET', 'No active user available for incoming callback.');
+    if (!targetUser) {
+      throw createAppError(404, 'NO_ROUTING_TARGET', 'No active user available for incoming callback.');
+    }
 
-    const nowIso = new Date().toISOString();
-    const contact = db.contacts.find((c) => c.workspaceId === ws.id && c.phoneE164 === fromNorm.e164);
+    const now = new Date();
+    const nowIso = now.toISOString();
+    const contactRow = await tx.contact.findFirst({
+      where: { workspaceId: ws.id, phoneE164: fromNorm.e164 || input.fromRaw },
+    });
+    const catRow = contactRow?.categoryId
+      ? await tx.category.findUnique({ where: { id: contactRow.categoryId }, select: { name: true } })
+      : null;
 
-    persistAndEmitNotification(db, {
+    await createAndEmitNotification(tx, {
       workspaceId: ws.id,
       userId: targetUser.id,
       event: 'IncomingCall',
-      title: `Incoming callback from ${contact?.name || fromNorm.e164 || input.fromRaw}`,
+      title: `Incoming callback from ${contactRow?.name || fromNorm.e164 || input.fromRaw}`,
       message: routingReason,
       severity: 'info',
       resourceType: 'incoming_call',
     });
 
-    db.calls.unshift({
-      id: `call_in_${crypto.randomUUID().slice(0, 8)}`,
-      workspaceId: ws.id,
-      reservationId: null,
-      direction: 'inbound',
-      userId: targetUser.id,
-      userName: targetUser.name,
-      userNameSnapshot: targetUser.name,
-      contactId: contact?.id ?? null,
-      contactName: contact?.name ?? (fromNorm.e164 || input.fromRaw),
-      contactNameSnapshot: contact?.name ?? (fromNorm.e164 || input.fromRaw),
-      companyName: contact?.company ?? '',
-      companyNameSnapshot: contact?.company ?? '',
-      categoryId: contact?.categoryId ?? null,
-      categoryNameSnapshot: contact?.categoryId
-        ? db.categories.find((c) => c.id === contact.categoryId)?.name ?? contact.categoryNameSnapshot ?? null
-        : null,
-      callerIdId: callerId?.id ?? '',
-      callerIdE164: input.toCallerIdE164,
-      providerId: input.providerId,
-      providerConnectionId: callerId?.providerConnectionId ?? '',
-      providerCallId: `in_${crypto.randomUUID().slice(0, 8)}`,
-      destinationE164: fromNorm.e164 || input.fromRaw,
-      destinationCountry: fromNorm.country || 'US',
-      status: 'ringing',
-      statusHistory: [{ status: 'ringing', source: 'webhook', detail: routingReason, at: nowIso }],
-      startedAt: nowIso,
-      answeredAt: null,
-      endedAt: null,
-      durationSeconds: 0,
-      outcome: null,
-      privateNotes: '',
-      estimatedRatePerMinuteUsd: 0,
-      heldAmountUsd: 0,
-      actualCostUsd: 0,
-      billedReconciled: true,
-      recording: null,
-      consent: null,
-      callbackRoutingReason: routingReason,
-      deletedAt: null,
-      createdAt: nowIso,
-      updatedAt: nowIso,
+    await tx.call.create({
+      data: {
+        id: `call_in_${crypto.randomUUID().slice(0, 8)}`,
+        workspaceId: ws.id,
+        reservationId: null,
+        direction: 'inbound',
+        userId: targetUser.id,
+        userName: targetUser.name,
+        userNameSnapshot: targetUser.name,
+        contactId: contactRow?.id ?? null,
+        contactName: contactRow?.name ?? (fromNorm.e164 || input.fromRaw),
+        contactNameSnapshot: contactRow?.name ?? (fromNorm.e164 || input.fromRaw),
+        companyName: contactRow?.company ?? '',
+        companyNameSnapshot: contactRow?.company ?? '',
+        categoryId: contactRow?.categoryId ?? null,
+        categoryNameSnapshot: catRow?.name ?? contactRow?.categoryNameSnapshot ?? null,
+        callerIdId: callerId?.id ?? '',
+        callerIdE164: input.toCallerIdE164,
+        providerId: input.providerId,
+        providerConnectionId: callerId?.providerConnectionId ?? '',
+        providerCallId: `in_${crypto.randomUUID().slice(0, 8)}`,
+        destinationE164: fromNorm.e164 || input.fromRaw,
+        destinationCountry: fromNorm.country || 'US',
+        status: 'ringing',
+        statusHistoryJson: asJson([{ status: 'ringing', source: 'webhook', detail: routingReason, at: nowIso }]),
+        startedAt: now,
+        answeredAt: null,
+        endedAt: null,
+        durationSeconds: 0,
+        outcome: null,
+        privateNotes: '',
+        estimatedRatePerMinuteUsd: 0,
+        heldAmountUsd: 0,
+        actualCostUsd: 0,
+        billedReconciled: true,
+        recordingJson: asNullableJson(null),
+        consentJson: asNullableJson(null),
+        callbackRoutingReason: routingReason,
+        deletedAt: null,
+        createdAt: now,
+        updatedAt: now,
+      },
     });
 
     return {
@@ -993,74 +1338,100 @@ export async function manualReleaseReservation(
   if (adminUser.role !== 'ADMIN') {
     throw createAppError(403, 'ADMIN_REQUIRED', 'Only Admin can manually release a reservation.');
   }
-  return store.withTransaction((db) => {
-    const res = db.reservations.find((r) => r.id === reservationId && r.workspaceId === workspaceId);
-    if (!res) throw createAppError(404, 'RESERVATION_NOT_FOUND', 'Reservation not found.');
-    if (!UNRELEASED_RESERVATION_STATES.has(res.state)) return res;
-    const prevState = res.state;
-    const nowIso = new Date().toISOString();
-    res.state = 'released';
-    res.releasedAt = nowIso;
-    res.releaseReason = `manual_admin_release:${reason}`;
-    res.updatedAt = nowIso;
+  return store.withDbTransaction(async (tx) => {
+    const resRow = await tx.reservation.findFirst({ where: { id: reservationId, workspaceId } });
+    if (!resRow) throw createAppError(404, 'RESERVATION_NOT_FOUND', 'Reservation not found.');
+    if (!UNRELEASED_RESERVATION_STATES.has(resRow.state)) return mapReservationRow(resRow);
 
-    appendAudit(db, {
+    const prevState = resRow.state;
+    const now = new Date();
+    const updated = mapReservationRow(
+      await tx.reservation.update({
+        where: { id: resRow.id },
+        data: {
+          state: 'released',
+          releasedAt: now,
+          releaseReason: `manual_admin_release:${reason}`,
+          updatedAt: now,
+        },
+      })
+    );
+
+    await createAuditLog(tx, {
       workspaceId,
       actor: adminUser,
       action: 'reservation.manual_release',
       resourceType: 'reservation',
-      resourceId: res.id,
-      metadata: { previousState: prevState, reason, callerIdId: res.callerIdId },
+      resourceId: updated.id,
+      metadata: { previousState: prevState, reason, callerIdId: updated.callerIdId },
     });
 
     broadcastDomainEvent({
       event: 'CallerIDReleased',
       workspaceId,
       publicToWorkspace: true,
-      payload: { reservationId: res.id, callerIdId: res.callerIdId, state: 'released' },
+      payload: { reservationId: updated.id, callerIdId: updated.callerIdId, state: 'released' },
     });
 
-    return res;
+    return updated;
   });
 }
 
 export async function runReservationExpiryJob(store: RinglyStore): Promise<number> {
-  return store.withTransaction((db) => {
-    const nowMs = Date.now();
-    let expiredCount = 0;
-    for (const r of db.reservations) {
-      if (r.state === 'reserved' && new Date(r.expiresAt).getTime() <= nowMs) {
-        r.state = 'expired';
-        r.releasedAt = new Date(nowMs).toISOString();
-        r.releaseReason = 'ttl_expired';
-        r.updatedAt = new Date(nowMs).toISOString();
-        expiredCount += 1;
+  const now = new Date();
+  const stale = await store.prisma.reservation.findMany({
+    where: {
+      state: 'reserved',
+      expiresAt: { lte: now },
+    },
+    select: { id: true, workspaceId: true, callerIdId: true },
+  });
 
-        broadcastDomainEvent({
-          event: 'CallerIDReleased',
-          workspaceId: r.workspaceId,
-          publicToWorkspace: true,
-          payload: { reservationId: r.id, callerIdId: r.callerIdId, state: 'expired' },
-        });
-      }
+  if (stale.length > 0) {
+    await store.prisma.reservation.updateMany({
+      where: {
+        id: { in: stale.map((r) => r.id) },
+        state: 'reserved',
+      },
+      data: {
+        state: 'expired',
+        releasedAt: now,
+        releaseReason: 'ttl_expired',
+        updatedAt: now,
+      },
+    });
+    for (const r of stale) {
+      broadcastDomainEvent({
+        event: 'CallerIDReleased',
+        workspaceId: r.workspaceId,
+        publicToWorkspace: true,
+        payload: { reservationId: r.id, callerIdId: r.callerIdId, state: 'expired' },
+      });
     }
-    db.jobRuns.unshift({
+  }
+
+  await store.prisma.jobRun.create({
+    data: {
       id: `job_${crypto.randomUUID().slice(0, 8)}`,
       jobName: 'reservation_expiry',
       status: 'ok',
-      processedCount: expiredCount,
-      detail: `Expired ${expiredCount} stale reserved hold(s); left initiating/active/uncertain untouched.`,
-      ranAt: new Date(nowMs).toISOString(),
-    });
-    if (db.jobRuns.length > 200) db.jobRuns.length = 200;
-    return expiredCount;
+      processedCount: stale.length,
+      detail: `Expired ${stale.length} stale reserved hold(s); left initiating/active/uncertain untouched.`,
+      ranAt: now,
+    },
   });
+
+  return stale.length;
 }
 
 export class CallService {
   constructor(private readonly store: RinglyStore) {}
 
-  async authorize(workspaceId: string, userId: string, input: { callerIdId: string; destination: string; contactId?: string | null }) {
+  async authorize(
+    workspaceId: string,
+    userId: string,
+    input: { callerIdId: string; destination: string; contactId?: string | null }
+  ) {
     const { result, encryptedCredentials } = await authorizeAndReserveWithCredentials(this.store, {
       workspaceId,
       userId,
@@ -1128,37 +1499,48 @@ export class CallService {
   }
 
   async getById(workspaceId: string, user: User, callId: string) {
-    const snap = await this.store.getSnapshot();
-    const call = snap.calls.find(
-      (c) => c.id === callId && c.workspaceId === workspaceId && !c.deletedAt
-    );
-    if (!call || (user.role !== 'ADMIN' && call.userId !== user.id)) {
+    const callRow = await this.store.prisma.call.findFirst({
+      where: { id: callId, workspaceId, deletedAt: null },
+    });
+    if (!callRow || (user.role !== 'ADMIN' && callRow.userId !== user.id)) {
       throw createAppError(404, 'NOT_FOUND', 'Call not found.');
     }
-    return call;
+    return mapCallRow(callRow);
   }
 
   async cancelReservation(workspaceId: string, user: User, reservationId: string) {
-    return this.store.withTransaction((db) => {
-      const r = db.reservations.find((x) => x.id === reservationId && x.workspaceId === workspaceId);
+    return this.store.withDbTransaction(async (tx) => {
+      const r = await tx.reservation.findFirst({ where: { id: reservationId, workspaceId } });
       if (!r) throw createAppError(404, 'RESERVATION_NOT_FOUND', 'Reservation not found.');
       if (r.userId !== user.id && user.role !== 'ADMIN') {
         throw createAppError(403, 'FORBIDDEN', 'Cannot cancel another user reservation.');
       }
       if (r.state !== 'reserved') {
-        throw createAppError(409, 'CANNOT_CANCEL_STATE', `Reservation in state "${r.state}" cannot be cancelled on timer/client cancel.`);
+        throw createAppError(
+          409,
+          'CANNOT_CANCEL_STATE',
+          `Reservation in state "${r.state}" cannot be cancelled on timer/client cancel.`
+        );
       }
-      r.state = 'released';
-      r.releasedAt = new Date().toISOString();
-      r.releaseReason = 'user_cancelled_before_initiation';
-      r.updatedAt = new Date().toISOString();
+      const now = new Date();
+      const updated = mapReservationRow(
+        await tx.reservation.update({
+          where: { id: r.id },
+          data: {
+            state: 'released',
+            releasedAt: now,
+            releaseReason: 'user_cancelled_before_initiation',
+            updatedAt: now,
+          },
+        })
+      );
       broadcastDomainEvent({
         event: 'CallerIDReleased',
-        workspaceId: r.workspaceId,
+        workspaceId: updated.workspaceId,
         publicToWorkspace: true,
-        payload: { reservationId: r.id, callerIdId: r.callerIdId, state: 'released' },
+        payload: { reservationId: updated.id, callerIdId: updated.callerIdId, state: 'released' },
       });
-      return r;
+      return updated;
     });
   }
 

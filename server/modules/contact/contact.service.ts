@@ -1,8 +1,9 @@
 import crypto from 'crypto';
-import { RinglyStore } from '../../database/index.ts';
-import type { Contact, User } from '../../database/types.ts';
+import type { RinglyStore } from '../../database/index.ts';
+import { asJson, mapContactRow, mapWorkspaceRow } from '../../database/mappers.ts';
+import type { Contact, ContactNote, User } from '../../database/types.ts';
 import { createAppError } from '../../utils/appError.ts';
-import { appendAudit } from '../../utils/audit.ts';
+import { createAuditLog } from '../../utils/audit.ts';
 import { isSafeHttpUrl, sanitizeCsvCell } from '../../utils/crypto.ts';
 import { broadcastDomainEvent } from '../../utils/events.ts';
 import { normalizePhoneE164 } from '../../utils/phone.ts';
@@ -13,22 +14,58 @@ export async function importContactsRows(
   actor: User,
   rows: Array<Record<string, string>>
 ) {
-  return store.withTransaction((db) => {
-    const ws = db.workspaces.find((w) => w.id === workspaceId);
-    if (!ws) throw createAppError(404, 'WORKSPACE_NOT_FOUND', 'Workspace not found.');
+  return store.withDbTransaction(async (tx) => {
+    const wsRow = await tx.workspace.findUnique({ where: { id: workspaceId } });
+    if (!wsRow) throw createAppError(404, 'WORKSPACE_NOT_FOUND', 'Workspace not found.');
+    const ws = mapWorkspaceRow(wsRow);
     if (actor.role !== 'ADMIN' && !ws.settings.allowUsersCsvImport) {
       throw createAppError(403, 'CSV_IMPORT_DISABLED', 'CSV import is disabled for normal users by Admin policy.');
     }
+
+    const [existingContacts, suppressedEntries, categories] = await Promise.all([
+      tx.contact.findMany({ where: { workspaceId }, select: { phoneE164: true } }),
+      tx.suppressionEntry.findMany({ where: { workspaceId, active: true }, select: { phoneE164: true } }),
+      tx.category.findMany({ where: { workspaceId }, select: { id: true, name: true } }),
+    ]);
+
+    const existingE164 = new Set(existingContacts.map((c) => c.phoneE164));
+    const suppressedSet = new Set(suppressedEntries.map((s) => s.phoneE164));
+    const categoryByName = new Map(categories.map((c) => [c.name.toLowerCase(), c]));
 
     let inserted = 0;
     let duplicatesSkipped = 0;
     let suppressedFlagged = 0;
     const errors: Array<{ row: number; reason: string }> = [];
-    const existingE164 = new Set(db.contacts.filter((c) => c.workspaceId === workspaceId).map((c) => c.phoneE164));
-    const suppressedSet = new Set(
-      db.suppressionEntries.filter((s) => s.workspaceId === workspaceId && s.active).map((s) => s.phoneE164)
-    );
-    const nowIso = new Date().toISOString();
+    const now = new Date();
+    const nowIso = now.toISOString();
+    const toInsert: Array<{
+      id: string;
+      workspaceId: string;
+      company: string;
+      name: string;
+      jobTitle: string;
+      phoneRaw: string;
+      phoneE164: string;
+      mobileRaw: string;
+      mobileE164: null;
+      additionalNumbers: string[];
+      email: string;
+      city: string;
+      state: string;
+      country: string;
+      timezone: string;
+      website: string;
+      linkedinUrl: string;
+      categoryId: string | null;
+      categoryNameSnapshot: string | null;
+      stage: string;
+      assignedUserId: null;
+      sharedNotesJson: ReturnType<typeof asJson>;
+      lastContactedAt: null;
+      archived: boolean;
+      createdAt: Date;
+      updatedAt: Date;
+    }> = [];
 
     rows.forEach((row, index) => {
       const name = (row.name || '').trim();
@@ -49,11 +86,12 @@ export async function importContactsRows(
       }
       existingE164.add(norm.e164);
 
-      const category = row.category
-        ? db.categories.find((c) => c.workspaceId === workspaceId && c.name.toLowerCase() === row.category.toLowerCase())
-        : undefined;
+      const category = row.category ? categoryByName.get(row.category.toLowerCase()) : undefined;
+      const notes: ContactNote[] = row.notes
+        ? [{ id: `note_${crypto.randomUUID().slice(0, 6)}`, authorUserId: actor.id, authorName: actor.name, text: row.notes.trim(), createdAt: nowIso }]
+        : [];
 
-      db.contacts.unshift({
+      toInsert.push({
         id: `cnt_${crypto.randomUUID().slice(0, 8)}`,
         workspaceId,
         company: (row.company || '').trim(),
@@ -75,18 +113,20 @@ export async function importContactsRows(
         categoryNameSnapshot: category?.name ?? null,
         stage: 'New',
         assignedUserId: null,
-        sharedNotes: row.notes
-          ? [{ id: `note_${crypto.randomUUID().slice(0, 6)}`, authorUserId: actor.id, authorName: actor.name, text: row.notes.trim(), createdAt: nowIso }]
-          : [],
+        sharedNotesJson: asJson(notes),
         lastContactedAt: null,
         archived: false,
-        createdAt: nowIso,
-        updatedAt: nowIso,
+        createdAt: now,
+        updatedAt: now,
       });
       inserted += 1;
     });
 
-    appendAudit(db, {
+    if (toInsert.length > 0) {
+      await tx.contact.createMany({ data: toInsert });
+    }
+
+    await createAuditLog(tx, {
       workspaceId,
       actor,
       action: 'contacts.csv_imported',
@@ -112,9 +152,10 @@ export async function exportContactsCsv(
   actor: User,
   scope: 'all' | 'assigned'
 ): Promise<string> {
-  return store.withTransaction((db) => {
-    const ws = db.workspaces.find((w) => w.id === workspaceId);
-    if (!ws) throw createAppError(404, 'WORKSPACE_NOT_FOUND', 'Workspace not found.');
+  return store.withDbTransaction(async (tx) => {
+    const wsRow = await tx.workspace.findUnique({ where: { id: workspaceId } });
+    if (!wsRow) throw createAppError(404, 'WORKSPACE_NOT_FOUND', 'Workspace not found.');
+    const ws = mapWorkspaceRow(wsRow);
 
     if (actor.role !== 'ADMIN') {
       if (scope === 'all') {
@@ -125,9 +166,15 @@ export async function exportContactsCsv(
       }
     }
 
-    const contacts = db.contacts.filter(
-      (c) => c.workspaceId === workspaceId && !c.archived && (scope === 'all' || c.assignedUserId === actor.id)
-    );
+    const contactRows = await tx.contact.findMany({
+      where: {
+        workspaceId,
+        archived: false,
+        ...(scope === 'all' ? {} : { assignedUserId: actor.id }),
+      },
+      orderBy: { createdAt: 'desc' },
+    });
+    const contacts = contactRows.map(mapContactRow);
 
     const header = [
       'Company',
@@ -163,7 +210,7 @@ export async function exportContactsCsv(
       );
     }
 
-    appendAudit(db, {
+    await createAuditLog(tx, {
       workspaceId,
       actor,
       action: 'contacts.csv_exported',
@@ -180,22 +227,27 @@ export class ContactService {
   constructor(private readonly store: RinglyStore) {}
 
   async list(workspaceId: string, filters: { q: string; categoryId: string; stage: string }) {
-    const search = filters.q.toLowerCase();
-    const snap = await this.store.getSnapshot();
-    return snap.contacts.filter((c) => {
-      if (c.workspaceId !== workspaceId || c.archived) return false;
-      if (filters.categoryId && c.categoryId !== filters.categoryId) return false;
-      if (filters.stage && c.stage !== filters.stage) return false;
-      if (search) {
-        return (
-          c.name.toLowerCase().includes(search) ||
-          c.company.toLowerCase().includes(search) ||
-          c.phoneE164.includes(search) ||
-          c.email.toLowerCase().includes(search)
-        );
-      }
-      return true;
+    const search = filters.q.trim();
+    const rows = await this.store.prisma.contact.findMany({
+      where: {
+        workspaceId,
+        archived: false,
+        ...(filters.categoryId ? { categoryId: filters.categoryId } : {}),
+        ...(filters.stage ? { stage: filters.stage } : {}),
+        ...(search
+          ? {
+              OR: [
+                { name: { contains: search, mode: 'insensitive' } },
+                { company: { contains: search, mode: 'insensitive' } },
+                { phoneE164: { contains: search } },
+                { email: { contains: search, mode: 'insensitive' } },
+              ],
+            }
+          : {}),
+      },
+      orderBy: { createdAt: 'desc' },
     });
+    return rows.map(mapContactRow);
   }
 
   async create(
@@ -227,12 +279,20 @@ export class ContactService {
     const norm = normalizePhoneE164(input.phone, input.country);
     if (!norm.valid) throw createAppError(400, 'INVALID_PHONE', norm.error || 'Invalid phone number.');
 
-    return this.store.withTransaction((db) => {
-      const now = new Date().toISOString();
-      const categoryNameSnapshot = input.categoryId
-        ? db.categories.find((c) => c.id === input.categoryId && c.workspaceId === workspaceId)?.name ?? null
-        : null;
-      const cnt: Contact = {
+    const catRow = input.categoryId
+      ? await this.store.prisma.category.findFirst({
+          where: { id: input.categoryId, workspaceId },
+          select: { name: true },
+        })
+      : null;
+
+    const now = new Date();
+    const notes: ContactNote[] = input.note
+      ? [{ id: `note_${crypto.randomUUID().slice(0, 6)}`, authorUserId: actor.id, authorName: actor.name, text: input.note.trim(), createdAt: now.toISOString() }]
+      : [];
+
+    const row = await this.store.prisma.contact.create({
+      data: {
         id: `cnt_${crypto.randomUUID().slice(0, 8)}`,
         workspaceId,
         company: input.company.trim(),
@@ -251,26 +311,24 @@ export class ContactService {
         website: input.website.trim(),
         linkedinUrl: input.linkedinUrl.trim(),
         categoryId: input.categoryId,
-        categoryNameSnapshot,
+        categoryNameSnapshot: catRow?.name ?? null,
         stage: input.stage,
         assignedUserId: null,
-        sharedNotes: input.note
-          ? [{ id: `note_${crypto.randomUUID().slice(0, 6)}`, authorUserId: actor.id, authorName: actor.name, text: input.note.trim(), createdAt: now }]
-          : [],
+        sharedNotesJson: asJson(notes),
         lastContactedAt: null,
         archived: false,
         createdAt: now,
         updatedAt: now,
-      };
-      db.contacts.unshift(cnt);
-      broadcastDomainEvent({
-        event: 'ContactCreated',
-        workspaceId,
-        publicToWorkspace: true,
-        payload: { contact: cnt },
-      });
-      return cnt;
+      },
     });
+    const cnt = mapContactRow(row);
+    broadcastDomainEvent({
+      event: 'ContactCreated',
+      workspaceId,
+      publicToWorkspace: true,
+      payload: { contact: cnt },
+    });
+    return cnt;
   }
 
   async update(
@@ -288,41 +346,62 @@ export class ContactService {
       archived?: boolean;
     }
   ) {
-    return this.store.withTransaction((db) => {
-      const contact = db.contacts.find((c) => c.id === contactId && c.workspaceId === workspaceId);
-      if (!contact) throw createAppError(404, 'CONTACT_NOT_FOUND', 'Contact not found.');
+    return this.store.withDbTransaction(async (tx) => {
+      const existingRow = await tx.contact.findFirst({
+        where: { id: contactId, workspaceId },
+      });
+      if (!existingRow) throw createAppError(404, 'CONTACT_NOT_FOUND', 'Contact not found.');
 
       if (input.assignedUserId !== undefined && actor.role !== 'ADMIN') {
         throw createAppError(403, 'ADMIN_REQUIRED', 'Only Admin can assign or reassign contacts.');
       }
       if (input.archived === true && actor.role !== 'ADMIN') {
-        if (contact.assignedUserId && contact.assignedUserId !== actor.id) {
-          throw createAppError(403, 'ARCHIVE_FORBIDDEN', 'You can only archive unassigned contacts or contacts assigned to you.');
+        if (existingRow.assignedUserId && existingRow.assignedUserId !== actor.id) {
+          throw createAppError(
+            403,
+            'ARCHIVE_FORBIDDEN',
+            'You can only archive unassigned contacts or contacts assigned to you.'
+          );
         }
       }
 
-      if (input.company !== undefined) contact.company = input.company.trim();
-      if (input.name !== undefined) contact.name = input.name.trim();
-      if (input.jobTitle !== undefined) contact.jobTitle = input.jobTitle.trim();
-      if (input.stage !== undefined) contact.stage = input.stage;
+      const data: Record<string, unknown> = { updatedAt: new Date() };
+      if (input.company !== undefined) data.company = input.company.trim();
+      if (input.name !== undefined) data.name = input.name.trim();
+      if (input.jobTitle !== undefined) data.jobTitle = input.jobTitle.trim();
+      if (input.stage !== undefined) data.stage = input.stage;
       if (input.categoryId !== undefined) {
-        contact.categoryId = input.categoryId;
-        contact.categoryNameSnapshot = input.categoryId
-          ? db.categories.find((c) => c.id === input.categoryId && c.workspaceId === workspaceId)?.name ?? null
+        data.categoryId = input.categoryId;
+        const catRow = input.categoryId
+          ? await tx.category.findFirst({
+              where: { id: input.categoryId, workspaceId },
+              select: { name: true },
+            })
           : null;
+        data.categoryNameSnapshot = catRow?.name ?? null;
       }
-      if (input.assignedUserId !== undefined) contact.assignedUserId = input.assignedUserId;
-      if (input.archived !== undefined) contact.archived = input.archived;
+      if (input.assignedUserId !== undefined) data.assignedUserId = input.assignedUserId;
+      if (input.archived !== undefined) data.archived = input.archived;
       if (input.noteText) {
-        contact.sharedNotes.unshift({
+        const currentNotes = Array.isArray(existingRow.sharedNotesJson)
+          ? ([...(existingRow.sharedNotesJson as unknown as ContactNote[])])
+          : [];
+        currentNotes.unshift({
           id: `note_${crypto.randomUUID().slice(0, 6)}`,
           authorUserId: actor.id,
           authorName: actor.name,
           text: input.noteText.trim(),
           createdAt: new Date().toISOString(),
         });
+        data.sharedNotesJson = asJson(currentNotes);
       }
-      contact.updatedAt = new Date().toISOString();
+
+      const contact = mapContactRow(
+        await tx.contact.update({
+          where: { id: existingRow.id },
+          data,
+        })
+      );
 
       broadcastDomainEvent({
         event: input.archived ? 'ContactArchived' : 'ContactUpdated',

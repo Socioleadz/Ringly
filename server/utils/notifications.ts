@@ -1,9 +1,13 @@
 import crypto from 'crypto';
-import type { NotificationRecord, RinglyDatabase } from '../database/types.ts';
+import type { PrismaClient } from '@prisma/client';
+import { mapNotificationRow, type PrismaTx } from '../database/mappers.ts';
+import type { NotificationRecord } from '../database/types.ts';
 import { broadcastDomainEvent } from './events.ts';
 
-export function persistAndEmitNotification(
-  db: RinglyDatabase,
+type NotificationDb = PrismaClient | PrismaTx;
+
+export async function createAndEmitNotification(
+  db: NotificationDb,
   input: {
     workspaceId: string;
     userId: string;
@@ -16,29 +20,36 @@ export function persistAndEmitNotification(
     dedupeKey?: string;
     adminOnly?: boolean;
   }
-): NotificationRecord | null {
+): Promise<NotificationRecord | null> {
   if (input.dedupeKey) {
-    const exists = db.notifications.some(
-      (n) => n.workspaceId === input.workspaceId && n.userId === input.userId && n.dedupeKey === input.dedupeKey
-    );
-    if (exists) return null;
+    const existing = await db.notification.findFirst({
+      where: {
+        workspaceId: input.workspaceId,
+        userId: input.userId,
+        dedupeKey: input.dedupeKey,
+      },
+      select: { id: true },
+    });
+    if (existing) return null;
   }
-  const ntf: NotificationRecord = {
-    id: `ntf_${crypto.randomUUID().slice(0, 10)}`,
-    workspaceId: input.workspaceId,
-    userId: input.userId,
-    event: input.event,
-    title: input.title,
-    message: input.message,
-    severity: input.severity ?? 'info',
-    resourceType: input.resourceType,
-    resourceId: input.resourceId,
-    dedupeKey: input.dedupeKey,
-    read: false,
-    createdAt: new Date().toISOString(),
-  };
-  db.notifications.unshift(ntf);
-  if (db.notifications.length > 1500) db.notifications.length = 1500;
+
+  const row = await db.notification.create({
+    data: {
+      id: `ntf_${crypto.randomUUID().slice(0, 10)}`,
+      workspaceId: input.workspaceId,
+      userId: input.userId,
+      event: input.event,
+      title: input.title,
+      message: input.message,
+      severity: input.severity ?? 'info',
+      resourceType: input.resourceType ?? null,
+      resourceId: input.resourceId ?? null,
+      dedupeKey: input.dedupeKey ?? null,
+      read: false,
+      createdAt: new Date(),
+    },
+  });
+  const ntf = mapNotificationRow(row);
 
   broadcastDomainEvent({
     event: input.event,

@@ -1,8 +1,9 @@
 import crypto from 'crypto';
-import { RinglyStore } from '../../database/index.ts';
+import type { RinglyStore } from '../../database/index.ts';
+import { mapSuppressionEntryRow } from '../../database/mappers.ts';
 import type { SuppressionReason, User } from '../../database/types.ts';
 import { createAppError } from '../../utils/appError.ts';
-import { appendAudit } from '../../utils/audit.ts';
+import { createAuditLog } from '../../utils/audit.ts';
 import { normalizePhoneE164 } from '../../utils/phone.ts';
 
 export class SuppressionService {
@@ -15,28 +16,32 @@ export class SuppressionService {
   ) {
     const norm = normalizePhoneE164(input.phone, 'US');
     if (!norm.valid) throw createAppError(400, 'INVALID_PHONE', norm.error || 'Invalid number.');
-    return this.store.withTransaction((db) => {
-      const existing = db.suppressionEntries.find(
-        (s) => s.workspaceId === workspaceId && s.phoneE164 === norm.e164 && s.active
-      );
-      if (existing) return existing;
-      const rec = {
-        id: `sup_${crypto.randomUUID().slice(0, 8)}`,
-        workspaceId,
-        phoneE164: norm.e164,
-        reason: input.reason,
-        note: input.note,
-        addedByUserId: actor.id,
-        addedByName: actor.name,
-        externalLegalBlock: false,
-        active: true,
-        removedByUserId: null,
-        removedReason: null,
-        removedAt: null,
-        createdAt: new Date().toISOString(),
-      };
-      db.suppressionEntries.unshift(rec);
-      appendAudit(db, {
+
+    return this.store.withDbTransaction(async (tx) => {
+      const existing = await tx.suppressionEntry.findFirst({
+        where: { workspaceId, phoneE164: norm.e164, active: true },
+      });
+      if (existing) return mapSuppressionEntryRow(existing);
+
+      const row = await tx.suppressionEntry.create({
+        data: {
+          id: `sup_${crypto.randomUUID().slice(0, 8)}`,
+          workspaceId,
+          phoneE164: norm.e164,
+          reason: input.reason,
+          note: input.note,
+          addedByUserId: actor.id,
+          addedByName: actor.name,
+          externalLegalBlock: false,
+          active: true,
+          removedByUserId: null,
+          removedReason: null,
+          removedAt: null,
+          createdAt: new Date(),
+        },
+      });
+      const rec = mapSuppressionEntryRow(row);
+      await createAuditLog(tx, {
         workspaceId,
         actor,
         action: 'suppression.added',
@@ -49,17 +54,26 @@ export class SuppressionService {
   }
 
   async remove(workspaceId: string, actor: User, id: string, reason: string) {
-    return this.store.withTransaction((db) => {
-      const rec = db.suppressionEntries.find((s) => s.id === id && s.workspaceId === workspaceId);
-      if (!rec) throw createAppError(404, 'NOT_FOUND', 'Suppression entry not found.');
-      if (rec.externalLegalBlock) {
+    return this.store.withDbTransaction(async (tx) => {
+      const existing = await tx.suppressionEntry.findFirst({
+        where: { id, workspaceId },
+      });
+      if (!existing) throw createAppError(404, 'NOT_FOUND', 'Suppression entry not found.');
+      if (existing.externalLegalBlock) {
         throw createAppError(403, 'LEGAL_BLOCK_IMMUTABLE', 'External or legal blocks cannot be removed by Admin.');
       }
-      rec.active = false;
-      rec.removedByUserId = actor.id;
-      rec.removedReason = reason;
-      rec.removedAt = new Date().toISOString();
-      appendAudit(db, {
+
+      const row = await tx.suppressionEntry.update({
+        where: { id: existing.id },
+        data: {
+          active: false,
+          removedByUserId: actor.id,
+          removedReason: reason,
+          removedAt: new Date(),
+        },
+      });
+      const rec = mapSuppressionEntryRow(row);
+      await createAuditLog(tx, {
         workspaceId,
         actor,
         action: 'suppression.removed',

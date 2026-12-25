@@ -1,7 +1,8 @@
 import crypto from 'crypto';
-import { RinglyStore } from '../../database/index.ts';
+import type { RinglyStore } from '../../database/index.ts';
+import { mapTargetRow } from '../../database/mappers.ts';
 import type { User } from '../../database/types.ts';
-import { appendAudit } from '../../utils/audit.ts';
+import { createAuditLog } from '../../utils/audit.ts';
 import { broadcastDomainEvent } from '../../utils/events.ts';
 
 export class TargetService {
@@ -12,44 +13,65 @@ export class TargetService {
     actor: User,
     input: { scope: 'team' | 'user'; userId?: string | null; callTarget: number; meetingTarget: number }
   ) {
-    return this.store.withTransaction((db) => {
+    return this.store.withDbTransaction(async (tx) => {
       const targetUserId = input.scope === 'user' ? input.userId ?? null : null;
-      let rec = db.targets.find(
-        (t) => t.workspaceId === workspaceId && t.scope === input.scope && t.userId === targetUserId && t.period === 'daily'
-      );
-      const now = new Date().toISOString();
-      if (rec) {
-        rec.callTarget = input.callTarget;
-        rec.meetingTarget = input.meetingTarget;
-        rec.updatedAt = now;
-      } else {
-        rec = {
-          id: `tgt_${crypto.randomUUID().slice(0, 6)}`,
+      const now = new Date();
+      const existing = await tx.target.findFirst({
+        where: {
           workspaceId,
           scope: input.scope,
           userId: targetUserId,
           period: 'daily',
-          callTarget: input.callTarget,
-          meetingTarget: input.meetingTarget,
-          updatedAt: now,
-        };
-        db.targets.push(rec);
-      }
+        },
+      });
+
+      const rec = mapTargetRow(
+        existing
+          ? await tx.target.update({
+              where: { id: existing.id },
+              data: {
+                callTarget: input.callTarget,
+                meetingTarget: input.meetingTarget,
+                updatedAt: now,
+              },
+            })
+          : await tx.target.create({
+              data: {
+                id: `tgt_${crypto.randomUUID().slice(0, 6)}`,
+                workspaceId,
+                scope: input.scope,
+                userId: targetUserId,
+                period: 'daily',
+                callTarget: input.callTarget,
+                meetingTarget: input.meetingTarget,
+                updatedAt: now,
+              },
+            })
+      );
+
       if (input.scope === 'user' && targetUserId) {
-        const usr = db.users.find((u) => u.id === targetUserId && u.workspaceId === workspaceId && !u.deletedAt);
-        if (usr) {
-          usr.dailyTarget = input.callTarget;
-          usr.dailyMeetingTarget = input.meetingTarget;
-          usr.updatedAt = now;
-        }
+        await tx.user.updateMany({
+          where: { id: targetUserId, workspaceId, deletedAt: null },
+          data: {
+            dailyTarget: input.callTarget,
+            dailyMeetingTarget: input.meetingTarget,
+            updatedAt: now,
+          },
+        });
       }
-      appendAudit(db, {
+
+      await createAuditLog(tx, {
         workspaceId,
         actor,
         action: 'target.updated',
         resourceType: 'target',
         resourceId: rec.id,
-        metadata: { scope: rec.scope, userId: targetUserId, callTarget: rec.callTarget, meetingTarget: rec.meetingTarget },
+        metadata: {
+          scope: rec.scope,
+          userId: targetUserId,
+          callTarget: rec.callTarget,
+          meetingTarget: rec.meetingTarget,
+        },
       });
       broadcastDomainEvent({
         event: 'TargetUpdated',
@@ -66,74 +88,121 @@ export class TargetService {
     actor: User,
     input: { callTarget: number; meetingTarget: number; userIds?: string[] }
   ) {
-    const updatedUsers = await this.store.withTransaction((db) => {
-      const now = new Date().toISOString();
-      const activeUsers = db.users.filter((u) => u.workspaceId === workspaceId && u.status === 'ACTIVE' && !u.deletedAt);
+    const updatedUsers = await this.store.withDbTransaction(async (tx) => {
+      const now = new Date();
+      const activeUsers = await tx.user.findMany({
+        where: { workspaceId, status: 'ACTIVE', deletedAt: null },
+        select: { id: true, dailyTarget: true, dailyMeetingTarget: true },
+      });
       const targetSet = input.userIds && input.userIds.length > 0 ? new Set(input.userIds) : null;
-      let count = 0;
+      const toUpdateIds = activeUsers
+        .filter((u) => !targetSet || targetSet.has(u.id))
+        .map((u) => u.id);
 
-      for (const u of activeUsers) {
-        if (targetSet && !targetSet.has(u.id)) continue;
-        u.dailyTarget = input.callTarget;
-        u.dailyMeetingTarget = input.meetingTarget;
-        u.updatedAt = now;
-        const existing = db.targets.find(
-          (t) => t.workspaceId === workspaceId && t.scope === 'user' && t.userId === u.id && t.period === 'daily'
-        );
-        if (existing) {
-          existing.callTarget = input.callTarget;
-          existing.meetingTarget = input.meetingTarget;
-          existing.updatedAt = now;
-        } else {
-          db.targets.push({
-            id: `tgt_${crypto.randomUUID().slice(0, 6)}`,
-            workspaceId,
-            scope: 'user',
-            userId: u.id,
-            period: 'daily',
-            callTarget: input.callTarget,
-            meetingTarget: input.meetingTarget,
+      if (toUpdateIds.length > 0) {
+        await tx.user.updateMany({
+          where: { id: { in: toUpdateIds }, workspaceId },
+          data: {
+            dailyTarget: input.callTarget,
+            dailyMeetingTarget: input.meetingTarget,
             updatedAt: now,
-          });
-        }
-        count++;
-      }
-
-      const teamCallsTotal = activeUsers.reduce((sum, u) => sum + u.dailyTarget, 0);
-      const teamMeetingsTotal = activeUsers.reduce((sum, u) => sum + (u.dailyMeetingTarget ?? 3), 0);
-      const teamRec = db.targets.find((t) => t.workspaceId === workspaceId && t.scope === 'team' && t.period === 'daily');
-      if (teamRec) {
-        teamRec.callTarget = teamCallsTotal;
-        teamRec.meetingTarget = teamMeetingsTotal;
-        teamRec.updatedAt = now;
-      } else {
-        db.targets.push({
-          id: `tgt_${crypto.randomUUID().slice(0, 6)}`,
-          workspaceId,
-          scope: 'team',
-          userId: null,
-          period: 'daily',
-          callTarget: teamCallsTotal,
-          meetingTarget: teamMeetingsTotal,
-          updatedAt: now,
+          },
         });
       }
 
-      appendAudit(db, {
+      const existingTargets = await tx.target.findMany({
+        where: {
+          workspaceId,
+          scope: 'user',
+          userId: { in: toUpdateIds },
+          period: 'daily',
+        },
+      });
+      const existingByUser = new Map(existingTargets.map((t) => [t.userId, t]));
+
+      for (const uid of toUpdateIds) {
+        const existing = existingByUser.get(uid);
+        if (existing) {
+          await tx.target.update({
+            where: { id: existing.id },
+            data: {
+              callTarget: input.callTarget,
+              meetingTarget: input.meetingTarget,
+              updatedAt: now,
+            },
+          });
+        } else {
+          await tx.target.create({
+            data: {
+              id: `tgt_${crypto.randomUUID().slice(0, 6)}`,
+              workspaceId,
+              scope: 'user',
+              userId: uid,
+              period: 'daily',
+              callTarget: input.callTarget,
+              meetingTarget: input.meetingTarget,
+              updatedAt: now,
+            },
+          });
+        }
+      }
+
+      const teamCallsTotal = activeUsers.reduce(
+        (sum, u) => sum + (!targetSet || targetSet.has(u.id) ? input.callTarget : u.dailyTarget),
+        0
+      );
+      const teamMeetingsTotal = activeUsers.reduce(
+        (sum, u) =>
+          sum + (!targetSet || targetSet.has(u.id) ? input.meetingTarget : u.dailyMeetingTarget ?? 3),
+        0
+      );
+
+      const teamRec = await tx.target.findFirst({
+        where: { workspaceId, scope: 'team', period: 'daily' },
+      });
+      if (teamRec) {
+        await tx.target.update({
+          where: { id: teamRec.id },
+          data: {
+            callTarget: teamCallsTotal,
+            meetingTarget: teamMeetingsTotal,
+            updatedAt: now,
+          },
+        });
+      } else {
+        await tx.target.create({
+          data: {
+            id: `tgt_${crypto.randomUUID().slice(0, 6)}`,
+            workspaceId,
+            scope: 'team',
+            userId: null,
+            period: 'daily',
+            callTarget: teamCallsTotal,
+            meetingTarget: teamMeetingsTotal,
+            updatedAt: now,
+          },
+        });
+      }
+
+      await createAuditLog(tx, {
         workspaceId,
         actor,
         action: 'target.bulk_assigned',
         resourceType: 'target',
         resourceId: workspaceId,
-        metadata: { callTarget: input.callTarget, meetingTarget: input.meetingTarget, usersUpdated: count },
+        metadata: {
+          callTarget: input.callTarget,
+          meetingTarget: input.meetingTarget,
+          usersUpdated: toUpdateIds.length,
+        },
       });
       broadcastDomainEvent({
         event: 'TargetUpdated',
         workspaceId,
         publicToWorkspace: true,
-        payload: { bulk: true, callTarget: input.callTarget, count },
+        payload: { bulk: true, callTarget: input.callTarget, count: toUpdateIds.length },
       });
-      return count;
+      return toUpdateIds.length;
     });
 
     return { ok: true, updatedUsers, callTarget: input.callTarget, meetingTarget: input.meetingTarget };

@@ -25,12 +25,16 @@ afterEach(() => {
 
 async function setupWorkspace() {
   const rawStore = new TestInMemoryStore();
-  const store = rawStore as unknown as RinglyStore & { snapshot: TestInMemoryStore['snapshot'] };
+  const store = rawStore as unknown as RinglyStore;
   const { workspace, admin, users } = await createTestWorkspace(rawStore, 'Test Sales Org');
   const rep1 = users[1];
   const rep2 = users[2];
-  const callerIds = rawStore.snapshot.callerIds.filter((c) => c.workspaceId === workspace.id);
-  const contacts = rawStore.snapshot.contacts.filter((c) => c.workspaceId === workspace.id);
+  const callerIds = await store.prisma.callerIdNumber.findMany({
+    where: { workspaceId: workspace.id },
+  });
+  const contacts = await store.prisma.contact.findMany({
+    where: { workspaceId: workspace.id },
+  });
   return { store, workspace, admin, rep1, rep2, callerIds, contacts };
 }
 
@@ -38,19 +42,19 @@ async function configureLiveSignalWireForTest(
   store: RinglyStore,
   workspaceId: string
 ) {
-  await store.withTransaction((db) => {
-    const conn = db.providerConnections.find(
-      (p) => p.workspaceId === workspaceId && p.providerId === 'signalwire'
-    )!;
-    conn.status = 'connected';
-    conn.encryptedCredentials = encryptSecret(
-      JSON.stringify({
-        projectId: 'proj_unit_test',
-        apiToken: 'token_unit_test',
-        spaceUrl: 'unit-test.signalwire.com',
-        signingKey: 'test_sw_secret',
-      })
-    );
+  await store.prisma.providerConnection.update({
+    where: { workspaceId_providerId: { workspaceId, providerId: 'signalwire' } },
+    data: {
+      status: 'connected',
+      encryptedCredentials: encryptSecret(
+        JSON.stringify({
+          projectId: 'proj_unit_test',
+          apiToken: 'token_unit_test',
+          spaceUrl: 'unit-test.signalwire.com',
+          signingKey: 'test_sw_secret',
+        })
+      ),
+    },
   });
 }
 
@@ -99,10 +103,10 @@ describe('Ringly P0 & P1 Acceptance Suite', () => {
   it('P0 #2: browser token generation fails closed without credentials and issues real Twilio VoiceGrant JWT with credentials', async () => {
     await expect(getProviderAdapter('twilio').createBrowserToken('usr_1', 'ws_1', null)).rejects.toThrow(/requires/i);
     const tok = await getProviderAdapter('twilio').createBrowserToken('usr_1', 'ws_1', {
-      accountSid: `AC${"0".repeat(32)}`,
-      apiKeySid: `SK${"0".repeat(32)}`,
+       accountSid: ['AC', '0'.repeat(32)].join(''),
+      apiKeySid: ['SK', '0'.repeat(32)].join(''),
       apiKeySecret: 'secret_value_for_unit_test_only',
-      twimlAppSid: `AP${"0".repeat(32)}`,
+      twimlAppSid: ['AP', '0'.repeat(32)].join(''),
     });
     expect(tok.pstnDirectDialAllowed).toBe(false);
     expect(tok.token.split('.')).toHaveLength(3);
@@ -316,9 +320,9 @@ describe('Ringly P0 & P1 Acceptance Suite', () => {
       callerIdId: callerIds[0].id,
       destinationRaw: '+15125550114',
     });
-    await store.withTransaction((db) => {
-      const r = db.reservations.find((x) => x.id === auth.reservation.id)!;
-      r.expiresAt = new Date(Date.now() - 5000).toISOString();
+    await store.prisma.reservation.update({
+      where: { id: auth.reservation.id },
+      data: { expiresAt: new Date(Date.now() - 5000) },
     });
     await expect(
       initiateCallFromReservation(store, {
@@ -348,13 +352,15 @@ describe('Ringly P0 & P1 Acceptance Suite', () => {
       webhookBaseUrl: 'https://test.ringly.local',
     });
     expect(init.reservation.state).toBe('uncertain');
-    await store.withTransaction((db) => {
-      const r = db.reservations.find((x) => x.id === auth.reservation.id)!;
-      r.expiresAt = new Date(Date.now() - 60_000).toISOString();
+    await store.prisma.reservation.update({
+      where: { id: auth.reservation.id },
+      data: { expiresAt: new Date(Date.now() - 60_000) },
     });
     await runReservationExpiryJob(store);
-    const after = store.snapshot.reservations.find((x) => x.id === auth.reservation.id)!;
-    expect(after.state).toBe('uncertain');
+    const after = await store.prisma.reservation.findUnique({
+      where: { id: auth.reservation.id },
+    });
+    expect(after?.state).toBe('uncertain');
   });
 
   it('P0 #8b: unconfigured live provider fails closed with PROVIDER_CREDENTIALS_MISSING and zero HTTP calls', async () => {
@@ -380,11 +386,18 @@ describe('Ringly P0 & P1 Acceptance Suite', () => {
 
   it('P0 #9: concurrent calls cannot overshoot workspace daily spending cap', async () => {
     const { store, workspace, rep1, rep2, callerIds } = await setupWorkspace();
-    await store.withTransaction((db) => {
-      db.calls = db.calls.filter((c) => c.workspaceId !== workspace.id);
-      const ws = db.workspaces.find((w) => w.id === workspace.id)!;
-      ws.settings.maxCallDurationSeconds = 900; // 15m * $0.015 = $0.225 hold per US call
-      ws.settings.workspaceDailySpendCapUsd = 0.3; // fits at most 1 hold ($0.225)
+    await store.withDbTransaction(async (tx) => {
+      await tx.call.deleteMany({ where: { workspaceId: workspace.id } });
+      const ws = await tx.workspace.findUnique({ where: { id: workspace.id } });
+      const nextSettings = {
+        ...(ws!.settingsJson as Record<string, unknown>),
+        maxCallDurationSeconds: 900, // 15m * $0.015 = $0.225 hold per US call
+        workspaceDailySpendCapUsd: 0.3, // fits at most 1 hold ($0.225)
+      };
+      await tx.workspace.update({
+        where: { id: workspace.id },
+        data: { settingsJson: nextSettings },
+      });
     });
     const results = await Promise.allSettled([
       authorizeAndReserveCall(store, { workspaceId: workspace.id, userId: rep1.id, callerIdId: callerIds[0].id, destinationRaw: '+15125550114' }),
@@ -438,10 +451,10 @@ describe('Ringly P0 & P1 Acceptance Suite', () => {
       { name: 'Still Blocked', phone: '+18005550199', country: 'US' },
     ]);
     expect(report.suppressedFlagged).toBe(1);
-    const active = store.snapshot.suppressionEntries.some(
-      (s) => s.workspaceId === workspace.id && s.phoneE164 === '+18005550199' && s.active
-    );
-    expect(active).toBe(true);
+    const active = await store.prisma.suppressionEntry.count({
+      where: { workspaceId: workspace.id, phoneE164: '+18005550199', active: true },
+    });
+    expect(active).toBeGreaterThan(0);
   });
 
   it('P1: incoming callback routes to most recent outbound rep without blocking outbound reservation', async () => {
@@ -498,10 +511,9 @@ describe('Ringly P0 & P1 Acceptance Suite', () => {
 
   it('Global Numbers: any active workspace user can select any approved caller ID', async () => {
     const { store, workspace, rep2, callerIds } = await setupWorkspace();
-    await store.withTransaction((db) => {
-      const cid = db.callerIds.find((c) => c.id === callerIds[0].id)!;
-      cid.isSharedPool = false;
-      cid.assignedUserIds = [];
+    await store.prisma.callerIdNumber.update({
+      where: { id: callerIds[0].id },
+      data: { isSharedPool: false, assignedUserIds: [] },
     });
     const auth = await authorizeAndReserveCall(store, {
       workspaceId: workspace.id,
@@ -539,9 +551,15 @@ describe('Ringly P0 & P1 Acceptance Suite', () => {
 
   it('Scripts: assigns independent private scripts per user with no forced sync', async () => {
     const { store, workspace, admin, rep1, rep2 } = await setupWorkspace();
-    const adminScripts = store.snapshot.scripts.filter((s) => s.workspaceId === workspace.id && s.ownerUserId === admin.id);
-    const rep1Scripts = store.snapshot.scripts.filter((s) => s.workspaceId === workspace.id && s.ownerUserId === rep1.id);
-    const rep2Scripts = store.snapshot.scripts.filter((s) => s.workspaceId === workspace.id && s.ownerUserId === rep2.id);
+    const adminScripts = await store.prisma.callScript.findMany({
+      where: { workspaceId: workspace.id, ownerUserId: admin.id },
+    });
+    const rep1Scripts = await store.prisma.callScript.findMany({
+      where: { workspaceId: workspace.id, ownerUserId: rep1.id },
+    });
+    const rep2Scripts = await store.prisma.callScript.findMany({
+      where: { workspaceId: workspace.id, ownerUserId: rep2.id },
+    });
 
     expect(adminScripts.length).toBeGreaterThan(0);
     expect(rep1Scripts.length).toBeGreaterThan(0);
@@ -549,13 +567,15 @@ describe('Ringly P0 & P1 Acceptance Suite', () => {
     expect(adminScripts[0].id).not.toBe(rep1Scripts[0].id);
 
     const originalRepOpening = rep1Scripts[0].opening;
-    await store.withTransaction((db) => {
-      const adm = db.scripts.find((s) => s.id === adminScripts[0].id)!;
-      adm.opening = 'Custom Admin-only opening text';
+    await store.prisma.callScript.update({
+      where: { id: adminScripts[0].id },
+      data: { opening: 'Custom Admin-only opening text' },
     });
 
-    const rep1After = store.snapshot.scripts.find((s) => s.id === rep1Scripts[0].id)!;
-    expect(rep1After.opening).toBe(originalRepOpening);
+    const rep1After = await store.prisma.callScript.findUnique({
+      where: { id: rep1Scripts[0].id },
+    });
+    expect(rep1After?.opening).toBe(originalRepOpening);
   });
 
   it('Snapshots: renaming or archiving a category preserves historical call & contact snapshots', async () => {
@@ -563,14 +583,13 @@ describe('Ringly P0 & P1 Acceptance Suite', () => {
     await configureLiveSignalWireForTest(store, workspace.id);
     mockLiveSignalWireAccepted();
 
-    const cat = store.snapshot.categories.find((c) => c.workspaceId === workspace.id)!;
+    const cat = (await store.prisma.category.findFirst({ where: { workspaceId: workspace.id } }))!;
     const originalCatName = cat.name;
 
-    const contact = store.snapshot.contacts.find((c) => c.workspaceId === workspace.id)!;
-    await store.withTransaction((db) => {
-      const c = db.contacts.find((x) => x.id === contact.id)!;
-      c.categoryId = cat.id;
-      c.categoryNameSnapshot = cat.name;
+    const contact = (await store.prisma.contact.findFirst({ where: { workspaceId: workspace.id } }))!;
+    await store.prisma.contact.update({
+      where: { id: contact.id },
+      data: { categoryId: cat.id, categoryNameSnapshot: cat.name },
     });
 
     const auth = await authorizeAndReserveCall(store, {
@@ -588,16 +607,15 @@ describe('Ringly P0 & P1 Acceptance Suite', () => {
     });
 
     // Rename & soft-archive category
-    await store.withTransaction((db) => {
-      const target = db.categories.find((c) => c.id === cat.id)!;
-      target.name = 'Renamed Completely';
-      target.archived = true;
+    await store.prisma.category.update({
+      where: { id: cat.id },
+      data: { name: 'Renamed Completely', archived: true },
     });
 
-    const historicalCall = store.snapshot.calls.find((c) => c.id === init.call.id)!;
-    const historicalContact = store.snapshot.contacts.find((c) => c.id === contact.id)!;
-    expect(historicalCall.categoryNameSnapshot).toBe(originalCatName);
-    expect(historicalContact.categoryNameSnapshot).toBe(originalCatName);
+    const historicalCall = await store.prisma.call.findUnique({ where: { id: init.call.id } });
+    const historicalContact = await store.prisma.contact.findUnique({ where: { id: contact.id } });
+    expect(historicalCall?.categoryNameSnapshot).toBe(originalCatName);
+    expect(historicalContact?.categoryNameSnapshot).toBe(originalCatName);
   });
 
   it('Recordings: saved recording segments persist independently of outcome logging', async () => {
@@ -621,59 +639,66 @@ describe('Ringly P0 & P1 Acceptance Suite', () => {
     });
 
     const nowIso = new Date().toISOString();
-    await store.withTransaction((db) => {
-      const call = db.calls.find((c) => c.id === init.call.id)!;
-      call.recording = {
-        id: 'rec_test_multi',
-        providerRecordingId: null,
-        controlId: null,
-        status: 'completed',
-        durationSeconds: 18,
-        format: 'webm',
-        channels: 'mono',
-        hasRealAudio: true,
-        startedAt: nowIso,
-        segments: [
-          {
-            id: 'seg_1',
-            index: 0,
-            filename: 'call_seg_0.webm',
-            mimeType: 'audio/webm',
-            sizeBytes: 2048,
-            durationSeconds: 10,
-            startedAt: nowIso,
-            endedAt: nowIso,
-          },
-          {
-            id: 'seg_2',
-            index: 1,
-            filename: 'call_seg_1.webm',
-            mimeType: 'audio/webm',
-            sizeBytes: 1536,
-            durationSeconds: 8,
-            startedAt: nowIso,
-            endedAt: nowIso,
-          },
-        ],
-        events: [
-          { type: 'start', at: nowIso },
-          { type: 'pause', at: nowIso },
-          { type: 'resume', at: nowIso },
-          { type: 'stop', at: nowIso },
-        ],
-        retentionExpiresAt: new Date(Date.now() + 90 * 86400_000).toISOString(),
-        createdAt: nowIso,
-        stoppedConfirmedAt: nowIso,
-        deletedAt: null,
-      };
+    await store.prisma.call.update({
+      where: { id: init.call.id },
+      data: {
+        recordingJson: {
+          id: 'rec_test_multi',
+          providerRecordingId: null,
+          controlId: null,
+          status: 'completed',
+          durationSeconds: 18,
+          format: 'webm',
+          channels: 'mono',
+          hasRealAudio: true,
+          startedAt: nowIso,
+          segments: [
+            {
+              id: 'seg_1',
+              index: 0,
+              filename: 'call_seg_0.webm',
+              mimeType: 'audio/webm',
+              sizeBytes: 2048,
+              durationSeconds: 10,
+              startedAt: nowIso,
+              endedAt: nowIso,
+            },
+            {
+              id: 'seg_2',
+              index: 1,
+              filename: 'call_seg_1.webm',
+              mimeType: 'audio/webm',
+              sizeBytes: 1536,
+              durationSeconds: 8,
+              startedAt: nowIso,
+              endedAt: nowIso,
+            },
+          ],
+          events: [
+            { type: 'start', at: nowIso },
+            { type: 'pause', at: nowIso },
+            { type: 'resume', at: nowIso },
+            { type: 'stop', at: nowIso },
+          ],
+          retentionExpiresAt: new Date(Date.now() + 90 * 86400_000).toISOString(),
+          createdAt: nowIso,
+          stoppedConfirmedAt: nowIso,
+          deletedAt: null,
+        },
+      },
     });
 
     // Even before logging any outcome, recording segments are intact
-    const beforeOutcome = store.snapshot.calls.find((c) => c.id === init.call.id)!;
-    expect(beforeOutcome.outcome).toBeNull();
-    expect(beforeOutcome.recording?.segments).toHaveLength(2);
-    expect(beforeOutcome.recording?.hasRealAudio).toBe(true);
-    expect(beforeOutcome.recording?.events).toHaveLength(4);
+    const beforeOutcome = await store.prisma.call.findUnique({ where: { id: init.call.id } });
+    const rec = beforeOutcome?.recordingJson as {
+      segments?: unknown[];
+      hasRealAudio?: boolean;
+      events?: unknown[];
+    } | null;
+    expect(beforeOutcome?.outcome).toBeNull();
+    expect(rec?.segments).toHaveLength(2);
+    expect(rec?.hasRealAudio).toBe(true);
+    expect(rec?.events).toHaveLength(4);
   });
 
   it('Reminders: strictly private per user and due job notifies ONLY the owner', async () => {
@@ -681,37 +706,37 @@ describe('Ringly P0 & P1 Acceptance Suite', () => {
     const { runDueRemindersJob } = await import('../server/modules/reminder/reminder.service.ts');
 
     const dueId = 'rem_private_test_1';
-    const nowIso = new Date().toISOString();
-    await store.withTransaction((db) => {
-      db.reminders.push({
+    const now = new Date();
+    await store.prisma.reminder.create({
+      data: {
         id: dueId,
         workspaceId: workspace.id,
         ownerUserId: rep1.id,
         title: 'Secret personal check-in',
         notes: 'Private note',
         type: 'custom',
-        dueAt: new Date(Date.now() - 60_000).toISOString(),
+        dueAt: new Date(Date.now() - 60_000),
         timezone: 'UTC',
         status: 'pending',
         contactId: null,
         contactNameSnapshot: null,
         notifiedAt: null,
         completedAt: null,
-        createdAt: nowIso,
-        updatedAt: nowIso,
-      });
+        createdAt: now,
+        updatedAt: now,
+      },
     });
 
     const emittedCount = await runDueRemindersJob(store);
     expect(emittedCount).toBeGreaterThanOrEqual(1);
 
-    const repDue = store.snapshot.reminders.find((r) => r.id === dueId)!;
-    expect(repDue.notifiedAt).toBeTruthy();
+    const repDue = await store.prisma.reminder.findUnique({ where: { id: dueId } });
+    expect(repDue?.notifiedAt).toBeTruthy();
 
     // Notification MUST be strictly addressed to rep1 ONLY (zero Admin leak)
-    const dbNotifs = store.snapshot.notifications.filter(
-      (n) => n.resourceType === 'reminder' && n.resourceId === dueId
-    );
+    const dbNotifs = await store.prisma.notification.findMany({
+      where: { resourceType: 'reminder', resourceId: dueId },
+    });
     expect(dbNotifs).toHaveLength(1);
     expect(dbNotifs[0].userId).toBe(rep1.id);
     expect(dbNotifs[0].userId).not.toBe(admin.id);
@@ -719,8 +744,9 @@ describe('Ringly P0 & P1 Acceptance Suite', () => {
 
   it('Single Company: workspace exposes companyProfile defaults', async () => {
     const { store, workspace } = await setupWorkspace();
-    const ws = store.snapshot.workspaces.find((w) => w.id === workspace.id)!;
-    expect(ws.companyProfile).toBeDefined();
-    expect(ws.companyProfile?.name).toBe('Test Sales Org');
+    const ws = await store.prisma.workspace.findUnique({ where: { id: workspace.id } });
+    const profile = ws?.companyProfileJson as { name?: string } | null;
+    expect(profile).toBeDefined();
+    expect(profile?.name).toBe('Test Sales Org');
   });
 });

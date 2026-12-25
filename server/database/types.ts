@@ -633,28 +633,3 @@ export interface JobRunLog {
   detail: string;
   ranAt: string;
 }
-
-export interface RinglyDatabase {
-  workspaces: Workspace[];
-  users: User[];
-  invitations: Invitation[];
-  passwordResetTokens: PasswordResetToken[];
-  refreshTokens: RefreshTokenRecord[];
-  categories: Category[];
-  contacts: Contact[];
-  providerConnections: ProviderConnection[];
-  callerIds: CallerIdNumber[];
-  suppressionEntries: SuppressionEntry[];
-  recordingPolicies: RecordingPolicy[];
-  reservations: Reservation[];
-  calls: CallRecord[];
-  voicemails: VoicemailRecord[];
-  webhookEvents: WebhookEventLog[];
-  followUps: FollowUp[];
-  reminders: Reminder[];
-  scripts: CallScript[];
-  targets: TargetRecord[];
-  notifications: NotificationRecord[];
-  auditLogs: AuditLog[];
-  jobRuns: JobRunLog[];
-}

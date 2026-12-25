@@ -5,6 +5,7 @@ import {
   createDefaultRecordingPolicies,
   defaultWorkspaceSettings,
 } from '../server/database/defaults.ts';
+import { asJson, asNullableJson, toDate, toDateOrNull } from '../server/database/mappers.ts';
 import type { TestInMemoryStore } from './inMemoryStore.ts';
 import {
   CallerIdNumber,
@@ -12,14 +13,10 @@ import {
   CallScript,
   Category,
   Contact,
-  FollowUp,
-  NotificationRecord,
   ProviderConnection,
-  Reminder,
   SuppressionEntry,
   TargetRecord,
   User,
-  VoicemailRecord,
   Workspace,
 } from '../server/database/types.ts';
 
@@ -31,7 +28,7 @@ export async function createTestWorkspace(
   store: TestInMemoryStore,
   name = 'Test Sales Org'
 ): Promise<{ workspace: Workspace; admin: User; users: User[] }> {
-  return store.withTransaction((db) => {
+  return store.withDbTransaction(async (tx) => {
     const now = new Date();
     const iso = now.toISOString();
     const wsId = `ws_${crypto.randomUUID().slice(0, 8)}`;
@@ -81,6 +78,7 @@ export async function createTestWorkspace(
       timezone: 'America/New_York',
       defaultCallerIdId: null,
       dailyTarget: 25,
+      dailyMeetingTarget: 3,
       mfaEnabled: false,
       mfaSecretEncrypted: null,
       recoveryCodeHashes: [],
@@ -105,6 +103,7 @@ export async function createTestWorkspace(
       timezone: 'America/Chicago',
       defaultCallerIdId: null,
       dailyTarget: 40,
+      dailyMeetingTarget: 3,
       mfaEnabled: false,
       mfaSecretEncrypted: null,
       recoveryCodeHashes: [],
@@ -129,6 +128,7 @@ export async function createTestWorkspace(
       timezone: 'America/Los_Angeles',
       defaultCallerIdId: null,
       dailyTarget: 45,
+      dailyMeetingTarget: 3,
       mfaEnabled: false,
       mfaSecretEncrypted: null,
       recoveryCodeHashes: [],
@@ -408,9 +408,6 @@ export async function createTestWorkspace(
       });
     }
 
-    const followUps: FollowUp[] = [];
-    const reminders: Reminder[] = [];
-    const voicemails: VoicemailRecord[] = [];
     const scripts: CallScript[] = [admin, rep1, rep2].map((u) => ({
       id: `scr_${crypto.randomUUID().slice(0, 8)}`,
       workspaceId: wsId,
@@ -425,38 +422,223 @@ export async function createTestWorkspace(
       createdAt: iso,
       updatedAt: iso,
     }));
+
     const targets: TargetRecord[] = [
       { id: `tgt_${crypto.randomUUID().slice(0, 6)}`, workspaceId: wsId, scope: 'team', userId: null, period: 'daily', callTarget: 110, meetingTarget: 8, updatedAt: iso },
     ];
-    const notifications: NotificationRecord[] = [];
 
-    db.workspaces.push(workspace);
-    db.users.push(admin, rep1, rep2);
-    db.providerConnections.push(...providers);
-    db.callerIds.push(...callerIds);
-    db.recordingPolicies.push(...createDefaultRecordingPolicies(wsId));
-    db.categories.push(...categories);
-    db.contacts.push(...contacts);
-    db.suppressionEntries.push(...suppressionEntries);
-    db.calls.push(...calls);
-    db.followUps.push(...followUps);
-    db.reminders.push(...reminders);
-    db.voicemails.push(...voicemails);
-    db.scripts.push(...scripts);
-    db.targets.push(...targets);
-    db.notifications.push(...notifications);
-    db.auditLogs.push({
-      id: `aud_${crypto.randomUUID().slice(0, 8)}`,
-      workspaceId: wsId,
-      actorUserId: adminId,
-      actorName: admin.name,
-      actorRole: 'ADMIN',
-      action: 'test.workspace_created',
-      resourceType: 'workspace',
-      resourceId: wsId,
-      metadata: { providersCount: 5, callerIdsCount: callerIds.length },
-      requestContext: 'unit-test-fixture',
-      createdAt: iso,
+    await tx.workspace.create({
+      data: {
+        id: workspace.id,
+        name: workspace.name,
+        type: workspace.type,
+        ownerUserId: workspace.ownerUserId,
+        outboundSuspended: workspace.outboundSuspended,
+        outboundSuspendedReason: workspace.outboundSuspendedReason,
+        settingsJson: asJson(workspace.settings),
+        companyProfileJson: asNullableJson(workspace.companyProfile),
+        createdAt: now,
+        updatedAt: now,
+      },
+    });
+
+    await tx.user.createMany({
+      data: [admin, rep1, rep2].map((u) => ({
+        ...u,
+        createdAt: toDate(u.createdAt),
+        updatedAt: toDate(u.updatedAt),
+        deletedAt: toDateOrNull(u.deletedAt),
+      })),
+    });
+
+    await tx.providerConnection.createMany({
+      data: providers.map((p) => ({
+        id: p.id,
+        workspaceId: p.workspaceId,
+        providerId: p.providerId,
+        displayName: p.displayName,
+        mode: p.mode,
+        enabled: p.enabled,
+        status: p.status,
+        encryptedCredentials: p.encryptedCredentials,
+        credentialFieldsConfigured: p.credentialFieldsConfigured,
+        webhookUrlPath: p.webhookUrlPath,
+        answerUrlPath: p.answerUrlPath ?? `${p.webhookUrlPath}/answer`,
+        voiceCapabilitiesJson: asNullableJson(p.voiceCapabilitiesJson ?? null),
+        providerSpendCapUsd: p.providerSpendCapUsd,
+        geoPermissionsConfigured: p.geoPermissionsConfigured,
+        lastVerifiedAt: toDateOrNull(p.lastVerifiedAt),
+        lastError: p.lastError,
+        createdAt: now,
+        updatedAt: now,
+      })),
+    });
+
+    await tx.callerIdNumber.createMany({
+      data: callerIds.map((c) => ({
+        id: c.id,
+        workspaceId: c.workspaceId,
+        providerConnectionId: c.providerConnectionId,
+        providerId: c.providerId,
+        phoneE164: c.phoneE164,
+        label: c.label,
+        country: c.country,
+        numberType: c.numberType,
+        providerNumberSid: c.providerNumberSid ?? null,
+        webhookConfigured: c.webhookConfigured ?? false,
+        voiceCapabilitiesJson: asNullableJson(c.voiceCapabilitiesJson ?? null),
+        inboundCapable: c.inboundCapable,
+        outboundCapable: c.outboundCapable,
+        approvedForOutbound: c.approvedForOutbound,
+        approvedByUserId: c.approvedByUserId,
+        approvedAt: toDateOrNull(c.approvedAt),
+        status: c.status,
+        isSharedPool: c.isSharedPool,
+        assignedUserIds: c.assignedUserIds,
+        permittedCountries: c.permittedCountries,
+        providerPermittedCountries: c.providerPermittedCountries,
+        rateVerified: c.rateVerified,
+        createdAt: now,
+        updatedAt: now,
+      })),
+    });
+
+    await tx.recordingPolicy.createMany({
+      data: createDefaultRecordingPolicies(wsId).map((p) => ({
+        ...p,
+        updatedAt: toDate(p.updatedAt),
+      })),
+    });
+
+    await tx.category.createMany({
+      data: categories.map((c) => ({
+        ...c,
+        createdAt: toDate(c.createdAt),
+        updatedAt: toDate(c.updatedAt),
+      })),
+    });
+
+    await tx.contact.createMany({
+      data: contacts.map((c) => ({
+        id: c.id,
+        workspaceId: c.workspaceId,
+        company: c.company,
+        name: c.name,
+        jobTitle: c.jobTitle,
+        phoneRaw: c.phoneRaw,
+        phoneE164: c.phoneE164,
+        mobileRaw: c.mobileRaw,
+        mobileE164: c.mobileE164,
+        additionalNumbers: c.additionalNumbers,
+        email: c.email,
+        city: c.city,
+        state: c.state,
+        country: c.country,
+        timezone: c.timezone,
+        website: c.website,
+        linkedinUrl: c.linkedinUrl,
+        categoryId: c.categoryId,
+        categoryNameSnapshot: c.categoryNameSnapshot ?? null,
+        stage: c.stage,
+        assignedUserId: c.assignedUserId,
+        sharedNotesJson: asJson(c.sharedNotes),
+        lastContactedAt: toDateOrNull(c.lastContactedAt),
+        archived: c.archived,
+        createdAt: now,
+        updatedAt: now,
+      })),
+    });
+
+    await tx.suppressionEntry.createMany({
+      data: suppressionEntries.map((s) => ({
+        ...s,
+        removedAt: toDateOrNull(s.removedAt),
+        createdAt: toDate(s.createdAt),
+      })),
+    });
+
+    await tx.call.createMany({
+      data: calls.map((c) => ({
+        id: c.id,
+        workspaceId: c.workspaceId,
+        reservationId: c.reservationId,
+        direction: c.direction,
+        userId: c.userId,
+        userName: c.userName,
+        userNameSnapshot: c.userNameSnapshot ?? null,
+        contactId: c.contactId,
+        contactName: c.contactName,
+        contactNameSnapshot: c.contactNameSnapshot ?? null,
+        companyName: c.companyName,
+        companyNameSnapshot: c.companyNameSnapshot ?? null,
+        categoryId: c.categoryId,
+        categoryNameSnapshot: c.categoryNameSnapshot ?? null,
+        callerIdId: c.callerIdId,
+        callerIdE164: c.callerIdE164,
+        providerId: c.providerId,
+        providerConnectionId: c.providerConnectionId,
+        providerCallId: c.providerCallId,
+        destinationE164: c.destinationE164,
+        destinationCountry: c.destinationCountry,
+        status: c.status,
+        statusHistoryJson: asJson(c.statusHistory),
+        startedAt: toDate(c.startedAt),
+        answeredAt: toDateOrNull(c.answeredAt),
+        endedAt: toDateOrNull(c.endedAt),
+        durationSeconds: c.durationSeconds,
+        outcome: c.outcome,
+        privateNotes: c.privateNotes,
+        estimatedRatePerMinuteUsd: c.estimatedRatePerMinuteUsd,
+        heldAmountUsd: c.heldAmountUsd,
+        actualCostUsd: c.actualCostUsd,
+        billedReconciled: c.billedReconciled,
+        recordingJson: asNullableJson(c.recording),
+        consentJson: asNullableJson(c.consent),
+        callbackRoutingReason: c.callbackRoutingReason ?? null,
+        deletedAt: toDateOrNull(c.deletedAt),
+        createdAt: toDate(c.createdAt),
+        updatedAt: toDate(c.updatedAt),
+      })),
+    });
+
+    await tx.callScript.createMany({
+      data: scripts.map((s) => ({
+        id: s.id,
+        workspaceId: s.workspaceId,
+        ownerUserId: s.ownerUserId,
+        title: s.title,
+        categoryId: s.categoryId,
+        opening: s.opening,
+        sections: asJson(s.sections),
+        objections: asJson(s.objections),
+        closing: s.closing,
+        archived: s.archived,
+        createdAt: now,
+        updatedAt: now,
+      })),
+    });
+
+    await tx.target.createMany({
+      data: targets.map((t) => ({
+        ...t,
+        updatedAt: toDate(t.updatedAt),
+      })),
+    });
+
+    await tx.auditLog.create({
+      data: {
+        id: `aud_${crypto.randomUUID().slice(0, 8)}`,
+        workspaceId: wsId,
+        actorUserId: adminId,
+        actorName: admin.name,
+        actorRole: 'ADMIN',
+        action: 'test.workspace_created',
+        resourceType: 'workspace',
+        resourceId: wsId,
+        metadataJson: asJson({ providersCount: 5, callerIdsCount: callerIds.length }),
+        requestContext: 'unit-test-fixture',
+        createdAt: now,
+      },
     });
 
     return { workspace, admin, users: [admin, rep1, rep2] };

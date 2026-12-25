@@ -19,6 +19,7 @@ import {
   store,
   verifyDatabaseConnection,
 } from '../server/database/index.ts';
+import { asJson, asNullableJson, toDate, toDateOrNull } from '../server/database/mappers.ts';
 import { hashPassword } from '../server/utils/crypto.ts';
 
 async function main() {
@@ -28,8 +29,8 @@ async function main() {
   const isProd = process.env.NODE_ENV === 'production';
   const allowDevSeed = !isProd && process.env.SEED_DEV_DATA === 'true';
 
-  const snap = await store.getSnapshot();
-  if (snap.workspaces.length > 0) {
+  const existingCount = await store.prisma.workspace.count();
+  if (existingCount > 0) {
     console.log('[seed] Database already initialized. Skipping seed to preserve existing data.');
     return;
   }
@@ -46,62 +47,104 @@ async function main() {
     throw new Error('Set ADMIN_SEED_PASSWORD (min 8 chars) when running dev seed.');
   }
 
-  await store.withTransaction((db) => {
-    const now = new Date().toISOString();
+  await store.withWorkspaceLock('ringly:workspace_registration', async (tx) => {
+    const countInTx = await tx.workspace.count();
+    if (countInTx > 0) {
+      console.log('[seed] Database already initialized. Skipping seed to preserve existing data.');
+      return;
+    }
+
+    const now = new Date();
+    const iso = now.toISOString();
     const wsId = `ws_${crypto.randomUUID().slice(0, 8)}`;
     const adminId = `usr_${crypto.randomUUID().slice(0, 8)}`;
+    const companyName = process.env.COMPANY_SEED_NAME || 'Development Company';
     const settings = defaultWorkspaceSettings();
     settings.incomingFallbackUserId = adminId;
 
-    db.workspaces.push({
-      id: wsId,
-      name: process.env.COMPANY_SEED_NAME || 'Development Company',
-      type: 'COMPANY',
-      ownerUserId: adminId,
-      outboundSuspended: false,
-      outboundSuspendedReason: null,
-      settings,
-      companyProfile: {
-        name: process.env.COMPANY_SEED_NAME || 'Development Company',
-        address: '',
-        email,
-        phone: '',
-        website: '',
-        logoUrl: '',
+    await tx.workspace.create({
+      data: {
+        id: wsId,
+        name: companyName,
+        type: 'COMPANY',
+        ownerUserId: adminId,
+        outboundSuspended: false,
+        outboundSuspendedReason: null,
+        settingsJson: asJson(settings),
+        companyProfileJson: asJson({
+          name: companyName,
+          address: '',
+          email,
+          phone: '',
+          website: '',
+          logoUrl: '',
+          updatedAt: iso,
+          updatedByUserId: adminId,
+        }),
+        createdAt: now,
         updatedAt: now,
-        updatedByUserId: adminId,
       },
-      createdAt: now,
-      updatedAt: now,
     });
 
-    db.users.push({
-      id: adminId,
-      workspaceId: wsId,
-      email,
-      name: 'Initial Admin',
-      jobTitle: 'Administrator',
-      role: 'ADMIN',
-      status: 'ACTIVE',
-      emailVerified: true,
-      passwordHash: hashPassword(rawPassword),
-      sessionVersion: 1,
-      themePreference: 'system',
-      timezone: 'UTC',
-      defaultCallerIdId: null,
-      dailyTarget: 30,
-      dailyMeetingTarget: 3,
-      mfaEnabled: false,
-      mfaSecretEncrypted: null,
-      recoveryCodeHashes: [],
-      notificationsEnabled: true,
-      createdAt: now,
-      updatedAt: now,
-      deletedAt: null,
+    await tx.user.create({
+      data: {
+        id: adminId,
+        workspaceId: wsId,
+        email,
+        name: 'Initial Admin',
+        jobTitle: 'Administrator',
+        role: 'ADMIN',
+        status: 'ACTIVE',
+        emailVerified: true,
+        passwordHash: hashPassword(rawPassword),
+        sessionVersion: 1,
+        themePreference: 'system',
+        timezone: 'UTC',
+        defaultCallerIdId: null,
+        dailyTarget: 30,
+        dailyMeetingTarget: 3,
+        mfaEnabled: false,
+        mfaSecretEncrypted: null,
+        recoveryCodeHashes: [],
+        notificationsEnabled: true,
+        createdAt: now,
+        updatedAt: now,
+        deletedAt: null,
+      },
     });
 
-    db.providerConnections.push(...createDefaultProviderConnections(wsId));
-    db.recordingPolicies.push(...createDefaultRecordingPolicies(wsId));
+    const providers = createDefaultProviderConnections(wsId);
+    await tx.providerConnection.createMany({
+      data: providers.map((p) => ({
+        id: p.id,
+        workspaceId: p.workspaceId,
+        providerId: p.providerId,
+        displayName: p.displayName,
+        mode: 'live',
+        enabled: p.enabled,
+        status: p.status,
+        encryptedCredentials: p.encryptedCredentials,
+        credentialFieldsConfigured: p.credentialFieldsConfigured,
+        webhookUrlPath: p.webhookUrlPath,
+        answerUrlPath: p.answerUrlPath ?? `${p.webhookUrlPath}/answer`,
+        voiceCapabilitiesJson: asNullableJson(p.voiceCapabilitiesJson ?? null),
+        providerSpendCapUsd: p.providerSpendCapUsd,
+        geoPermissionsConfigured: p.geoPermissionsConfigured,
+        lastVerifiedAt: toDateOrNull(p.lastVerifiedAt),
+        lastError: p.lastError,
+        createdAt: now,
+        updatedAt: now,
+      })),
+    });
+
+    const policies = createDefaultRecordingPolicies(wsId);
+    await tx.recordingPolicy.createMany({
+      data: policies.map((p) => ({
+        ...p,
+        updatedAt: toDate(p.updatedAt),
+      })),
+    });
+
     console.log(`[seed] Created development workspace "${wsId}" with admin "${email}".`);
   });
 }

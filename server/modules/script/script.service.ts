@@ -1,8 +1,9 @@
 import crypto from 'crypto';
-import { RinglyStore } from '../../database/index.ts';
+import type { RinglyStore } from '../../database/index.ts';
+import { asJson, mapCallScriptRow } from '../../database/mappers.ts';
 import type { CallScript, User } from '../../database/types.ts';
 import { createAppError } from '../../utils/appError.ts';
-import { appendAudit } from '../../utils/audit.ts';
+import { createAuditLog } from '../../utils/audit.ts';
 
 export class ScriptService {
   constructor(private readonly store: RinglyStore) {}
@@ -20,25 +21,27 @@ export class ScriptService {
     },
     audit = false
   ) {
-    return this.store.withTransaction((db) => {
-      const now = new Date().toISOString();
-      const s: CallScript = {
-        id: `scr_${crypto.randomUUID().slice(0, 8)}`,
-        workspaceId,
-        ownerUserId: owner.id,
-        title: input.title.trim(),
-        categoryId: input.categoryId,
-        opening: input.opening.trim(),
-        sections: input.sections,
-        objections: input.objections,
-        closing: input.closing.trim(),
-        archived: false,
-        createdAt: now,
-        updatedAt: now,
-      };
-      db.scripts.unshift(s);
+    return this.store.withDbTransaction(async (tx) => {
+      const now = new Date();
+      const row = await tx.callScript.create({
+        data: {
+          id: `scr_${crypto.randomUUID().slice(0, 8)}`,
+          workspaceId,
+          ownerUserId: owner.id,
+          title: input.title.trim(),
+          categoryId: input.categoryId,
+          opening: input.opening.trim(),
+          sections: asJson(input.sections),
+          objections: asJson(input.objections),
+          closing: input.closing.trim(),
+          archived: false,
+          createdAt: now,
+          updatedAt: now,
+        },
+      });
+      const s = mapCallScriptRow(row);
       if (audit) {
-        appendAudit(db, {
+        await createAuditLog(tx, {
           workspaceId,
           actor: owner,
           action: 'script.created',
@@ -63,50 +66,63 @@ export class ScriptService {
       closing?: string;
     }
   ) {
-    return this.store.withTransaction((db) => {
-      const s = db.scripts.find(
-        (x) => x.id === id && x.workspaceId === workspaceId && x.ownerUserId === ownerId && !x.archived
-      );
-      if (!s) throw createAppError(404, 'SCRIPT_NOT_FOUND', 'Script not found in your personal library.');
-      if (input.title !== undefined) s.title = input.title.trim();
-      if (input.categoryId !== undefined) s.categoryId = input.categoryId;
-      if (input.opening !== undefined) s.opening = input.opening.trim();
-      if (input.sections !== undefined) s.sections = input.sections;
-      if (input.objections !== undefined) s.objections = input.objections;
-      if (input.closing !== undefined) s.closing = input.closing.trim();
-      s.updatedAt = new Date().toISOString();
-      return s;
+    const existing = await this.store.prisma.callScript.findFirst({
+      where: { id, workspaceId, ownerUserId: ownerId, archived: false },
     });
+    if (!existing) throw createAppError(404, 'SCRIPT_NOT_FOUND', 'Script not found in your personal library.');
+
+    const row = await this.store.prisma.callScript.update({
+      where: { id: existing.id },
+      data: {
+        ...(input.title !== undefined ? { title: input.title.trim() } : {}),
+        ...(input.categoryId !== undefined ? { categoryId: input.categoryId } : {}),
+        ...(input.opening !== undefined ? { opening: input.opening.trim() } : {}),
+        ...(input.sections !== undefined ? { sections: asJson(input.sections) } : {}),
+        ...(input.objections !== undefined ? { objections: asJson(input.objections) } : {}),
+        ...(input.closing !== undefined ? { closing: input.closing.trim() } : {}),
+        updatedAt: new Date(),
+      },
+    });
+    return mapCallScriptRow(row);
   }
 
   async duplicate(workspaceId: string, ownerId: string, id: string) {
-    return this.store.withTransaction((db) => {
-      const src = db.scripts.find(
-        (x) => x.id === id && x.workspaceId === workspaceId && x.ownerUserId === ownerId && !x.archived
-      );
-      if (!src) throw createAppError(404, 'SCRIPT_NOT_FOUND', 'Script not found.');
-      const now = new Date().toISOString();
-      const copy: CallScript = {
-        ...JSON.parse(JSON.stringify(src)),
+    const src = await this.store.prisma.callScript.findFirst({
+      where: { id, workspaceId, ownerUserId: ownerId, archived: false },
+    });
+    if (!src) throw createAppError(404, 'SCRIPT_NOT_FOUND', 'Script not found.');
+
+    const mapped = mapCallScriptRow(src);
+    const now = new Date();
+    const row = await this.store.prisma.callScript.create({
+      data: {
         id: `scr_${crypto.randomUUID().slice(0, 8)}`,
+        workspaceId: mapped.workspaceId,
         ownerUserId: ownerId,
-        title: `${src.title} (Copy)`,
+        title: `${mapped.title} (Copy)`,
+        categoryId: mapped.categoryId,
+        opening: mapped.opening,
+        sections: asJson(mapped.sections),
+        objections: asJson(mapped.objections),
+        closing: mapped.closing,
+        archived: false,
         createdAt: now,
         updatedAt: now,
-      };
-      db.scripts.unshift(copy);
-      return copy;
+      },
     });
+    return mapCallScriptRow(row);
   }
 
   async archive(workspaceId: string, ownerId: string, id: string) {
-    await this.store.withTransaction((db) => {
-      const s = db.scripts.find(
-        (x) => x.id === id && x.workspaceId === workspaceId && x.ownerUserId === ownerId && !x.archived
-      );
-      if (!s) throw createAppError(404, 'SCRIPT_NOT_FOUND', 'Script not found.');
-      s.archived = true;
-      s.updatedAt = new Date().toISOString();
+    const existing = await this.store.prisma.callScript.findFirst({
+      where: { id, workspaceId, ownerUserId: ownerId, archived: false },
+      select: { id: true },
+    });
+    if (!existing) throw createAppError(404, 'SCRIPT_NOT_FOUND', 'Script not found.');
+
+    await this.store.prisma.callScript.update({
+      where: { id: existing.id },
+      data: { archived: true, updatedAt: new Date() },
     });
     return { ok: true };
   }

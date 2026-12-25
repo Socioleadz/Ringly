@@ -3,7 +3,6 @@ export type { RinglyStore } from './pgStore.ts';
 export {
   createDefaultProviderConnections,
   createDefaultRecordingPolicies,
-  createEmptyDb,
   defaultCompanyProfile,
   defaultWorkspaceSettings,
   getWorkspaceCompanyProfile,

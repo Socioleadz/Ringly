@@ -1,9 +1,10 @@
 import crypto from 'crypto';
 import type { RinglyStore } from '../../database/index.ts';
+import { asNullableJson, mapCallRow } from '../../database/mappers.ts';
 import type { CallRecord, RecordingSegment, User } from '../../database/types.ts';
 import { getProviderAdapter } from '../../providers/adapters.ts';
 import { createAppError } from '../../utils/appError.ts';
-import { appendAudit } from '../../utils/audit.ts';
+import { createAuditLog } from '../../utils/audit.ts';
 import { decryptSecret, getJwtSecret, signJwt, verifyJwt } from '../../utils/crypto.ts';
 import { logger } from '../../utils/logger.ts';
 import { mimeToExt, sanitizeSegmentToken } from '../../utils/paths.ts';
@@ -16,28 +17,35 @@ export async function controlCallRecording(
   action: 'start' | 'pause' | 'resume' | 'stop' | 'consent_grant' | 'consent_refuse',
   dtmfDigit?: string
 ): Promise<CallRecord> {
-  const pre = await store.withTransaction((db) => {
-    const call = db.calls.find((c) => c.id === callId && c.workspaceId === workspaceId && !c.deletedAt);
-    if (!call) throw createAppError(404, 'CALL_NOT_FOUND', 'Call not found.');
-    if (user.role !== 'ADMIN' && call.userId !== user.id) {
-      throw createAppError(404, 'CALL_NOT_FOUND', 'Call not found.');
-    }
-    const conn = db.providerConnections.find((p) => p.id === call.providerConnectionId);
-    let credentials: Record<string, string> | null = null;
-    if (conn?.encryptedCredentials) {
-      try {
-        credentials = JSON.parse(decryptSecret(conn.encryptedCredentials)) as Record<string, string>;
-      } catch {
-        credentials = null;
-      }
-    }
-    return { call, credentials };
+  const preRow = await store.prisma.call.findFirst({
+    where: { id: callId, workspaceId, deletedAt: null },
   });
+  if (!preRow || (user.role !== 'ADMIN' && preRow.userId !== user.id)) {
+    throw createAppError(404, 'CALL_NOT_FOUND', 'Call not found.');
+  }
+  const preCall = mapCallRow(preRow);
+  const connRow = preCall.providerConnectionId
+    ? await store.prisma.providerConnection.findUnique({
+        where: { id: preCall.providerConnectionId },
+        select: { encryptedCredentials: true },
+      })
+    : null;
+  let credentials: Record<string, string> | null = null;
+  if (connRow?.encryptedCredentials) {
+    try {
+      credentials = JSON.parse(decryptSecret(connRow.encryptedCredentials)) as Record<string, string>;
+    } catch {
+      credentials = null;
+    }
+  }
 
   if (action === 'consent_refuse') {
-    return store.withTransaction((db) => {
-      const call = db.calls.find((c) => c.id === callId)!;
-      const nowIso = new Date().toISOString();
+    return store.withDbTransaction(async (tx) => {
+      const row = await tx.call.findUnique({ where: { id: callId } });
+      if (!row) throw createAppError(404, 'CALL_NOT_FOUND', 'Call not found.');
+      const call = mapCallRow(row);
+      const now = new Date();
+      const nowIso = now.toISOString();
       if (call.consent) {
         call.consent.consentStatus = 'refused';
         call.consent.consentAt = nowIso;
@@ -49,10 +57,23 @@ export async function controlCallRecording(
         call.recording.status = 'stopped';
         call.recording.stoppedConfirmedAt = nowIso;
         call.recording.events = call.recording.events || [];
-        call.recording.events.push({ type: 'consent_refused', at: nowIso, detail: dtmfDigit ? `DTMF ${dtmfDigit}` : 'Consent refused' });
+        call.recording.events.push({
+          type: 'consent_refused',
+          at: nowIso,
+          detail: dtmfDigit ? `DTMF ${dtmfDigit}` : 'Consent refused',
+        });
       }
-      call.updatedAt = nowIso;
-      appendAudit(db, {
+      const updated = mapCallRow(
+        await tx.call.update({
+          where: { id: callId },
+          data: {
+            consentJson: asNullableJson(call.consent),
+            recordingJson: asNullableJson(call.recording),
+            updatedAt: now,
+          },
+        })
+      );
+      await createAuditLog(tx, {
         workspaceId,
         actor: user,
         action: 'recording.consent_refused',
@@ -60,16 +81,23 @@ export async function controlCallRecording(
         resourceId: callId,
         metadata: { dtmfDigit: dtmfDigit ?? null },
       });
-      return call;
+      return updated;
     });
   }
 
   if (action === 'consent_grant') {
-    return store.withTransaction((db) => {
-      const call = db.calls.find((c) => c.id === callId)!;
-      const nowIso = new Date().toISOString();
+    return store.withDbTransaction(async (tx) => {
+      const row = await tx.call.findUnique({ where: { id: callId } });
+      if (!row) throw createAppError(404, 'CALL_NOT_FOUND', 'Call not found.');
+      const call = mapCallRow(row);
+      const now = new Date();
+      const nowIso = now.toISOString();
       if (!call.consent || call.consent.method === 'disabled') {
-        throw createAppError(403, 'RECORDING_POLICY_DISABLED', 'Recording is disabled by policy for this jurisdiction.');
+        throw createAppError(
+          403,
+          'RECORDING_POLICY_DISABLED',
+          'Recording is disabled by policy for this jurisdiction.'
+        );
       }
       call.consent.consentStatus = 'granted';
       call.consent.consentAt = nowIso;
@@ -81,29 +109,50 @@ export async function controlCallRecording(
         call.recording.startedAt = call.recording.startedAt || nowIso;
         call.recording.controlId = call.recording.controlId || `ctrl_${crypto.randomUUID().slice(0, 8)}`;
         call.recording.events = call.recording.events || [];
-        call.recording.events.push({ type: 'consent_granted', at: nowIso, detail: dtmfDigit ? `DTMF ${dtmfDigit}` : `Confirmed by ${user.name}` });
+        call.recording.events.push({
+          type: 'consent_granted',
+          at: nowIso,
+          detail: dtmfDigit ? `DTMF ${dtmfDigit}` : `Confirmed by ${user.name}`,
+        });
       }
-      call.updatedAt = nowIso;
-      return call;
+      return mapCallRow(
+        await tx.call.update({
+          where: { id: callId },
+          data: {
+            consentJson: asNullableJson(call.consent),
+            recordingJson: asNullableJson(call.recording),
+            updatedAt: now,
+          },
+        })
+      );
     });
   }
 
-  const adapter = getProviderAdapter(pre.call.providerId);
+  const adapter = getProviderAdapter(preCall.providerId);
   const result = await adapter.controlRecording(
-    pre.call.providerCallId || pre.call.id,
-    pre.call.recording?.controlId ?? null,
+    preCall.providerCallId || preCall.id,
+    preCall.recording?.controlId ?? null,
     action,
-    pre.credentials
+    credentials
   );
 
   if (!result.confirmed) {
-    throw createAppError(409, 'RECORDING_ACTION_NOT_CONFIRMED', result.error || 'Provider did not confirm recording change.');
+    throw createAppError(
+      409,
+      'RECORDING_ACTION_NOT_CONFIRMED',
+      result.error || 'Provider did not confirm recording change.'
+    );
   }
 
-  return store.withTransaction((db) => {
-    const call = db.calls.find((c) => c.id === callId)!;
-    const nowIso = new Date().toISOString();
-    if (!call.recording) throw createAppError(400, 'RECORDING_NOT_AVAILABLE', 'No recording object attached to this call.');
+  return store.withDbTransaction(async (tx) => {
+    const row = await tx.call.findUnique({ where: { id: callId } });
+    if (!row) throw createAppError(404, 'CALL_NOT_FOUND', 'Call not found.');
+    const call = mapCallRow(row);
+    const now = new Date();
+    const nowIso = now.toISOString();
+    if (!call.recording) {
+      throw createAppError(400, 'RECORDING_NOT_AVAILABLE', 'No recording object attached to this call.');
+    }
     if (action === 'start' && call.consent?.consentStatus !== 'granted') {
       throw createAppError(403, 'CONSENT_REQUIRED', 'Cannot start recording without confirmed consent.');
     }
@@ -115,8 +164,16 @@ export async function controlCallRecording(
       call.recording.stoppedConfirmedAt = nowIso;
       if (call.consent) call.consent.recordingStoppedAt = nowIso;
     }
-    call.updatedAt = nowIso;
-    return call;
+    return mapCallRow(
+      await tx.call.update({
+        where: { id: callId },
+        data: {
+          recordingJson: asNullableJson(call.recording),
+          consentJson: asNullableJson(call.consent),
+          updatedAt: now,
+        },
+      })
+    );
   });
 }
 
@@ -148,7 +205,9 @@ export class RecordingService {
       throw createAppError(400, 'EMPTY_AUDIO', 'Audio segment payload is empty or too small.');
     }
 
-    const allowedMime = /^audio\/(webm|ogg|mp4|m4a|mpeg|mp3|wav)$/i.test(input.rawMime) ? input.rawMime : 'audio/webm';
+    const allowedMime = /^audio\/(webm|ogg|mp4|m4a|mpeg|mp3|wav)$/i.test(input.rawMime)
+      ? input.rawMime
+      : 'audio/webm';
     const durationSeconds =
       Number.isFinite(input.durationSecRaw) && input.durationSecRaw >= 0
         ? Math.min(86400, Math.round(input.durationSecRaw))
@@ -163,13 +222,13 @@ export class RecordingService {
         : new Date().toISOString();
 
     // Authorize call ownership before persisting any audio bytes in PostgreSQL.
-    const preSnap = await this.store.getSnapshot();
-    const preCall = preSnap.calls.find(
-      (c) => c.id === input.callId && c.workspaceId === input.workspaceId && !c.deletedAt
-    );
-    if (!preCall || (input.user.role !== 'ADMIN' && preCall.userId !== input.user.id)) {
+    const preRow = await this.store.prisma.call.findFirst({
+      where: { id: input.callId, workspaceId: input.workspaceId, deletedAt: null },
+    });
+    if (!preRow || (input.user.role !== 'ADMIN' && preRow.userId !== input.user.id)) {
       throw createAppError(404, 'CALL_NOT_FOUND', 'Call not found.');
     }
+    const preCall = mapCallRow(preRow);
 
     const existingSegments = preCall.recording?.segments || [];
     const ext = mimeToExt(allowedMime);
@@ -185,15 +244,17 @@ export class RecordingService {
     });
 
     try {
-      return await this.store.withTransaction((db) => {
-        const call = db.calls.find(
-          (c) => c.id === input.callId && c.workspaceId === input.workspaceId && !c.deletedAt
-        );
-        if (!call || (input.user.role !== 'ADMIN' && call.userId !== input.user.id)) {
+      return await this.store.withDbTransaction(async (tx) => {
+        const row = await tx.call.findFirst({
+          where: { id: input.callId, workspaceId: input.workspaceId, deletedAt: null },
+        });
+        if (!row || (input.user.role !== 'ADMIN' && row.userId !== input.user.id)) {
           throw createAppError(404, 'CALL_NOT_FOUND', 'Call not found.');
         }
+        const call = mapCallRow(row);
+        const now = new Date();
+        const nowIso = now.toISOString();
 
-        const nowIso = new Date().toISOString();
         if (!call.recording) {
           call.recording = {
             id: `rec_${crypto.randomUUID().slice(0, 8)}`,
@@ -215,10 +276,9 @@ export class RecordingService {
         }
 
         const segments = call.recording.segments || [];
-        const nextIndex = segments.length;
         const seg: RecordingSegment = {
           id: `seg_${crypto.randomUUID().slice(0, 8)}`,
-          index: nextIndex,
+          index: segments.length,
           filename,
           mimeType: allowedMime,
           sizeBytes: input.buffer.length,
@@ -237,7 +297,14 @@ export class RecordingService {
           call.recording.status = 'completed';
           call.recording.stoppedConfirmedAt = endedAt;
         }
-        call.updatedAt = nowIso;
+
+        await tx.call.update({
+          where: { id: call.id },
+          data: {
+            recordingJson: asNullableJson(call.recording),
+            updatedAt: now,
+          },
+        });
 
         return { segment: seg, recording: call.recording };
       });
@@ -255,10 +322,10 @@ export class RecordingService {
   }
 
   async issuePlaybackGrant(workspaceId: string, actor: User, callId: string) {
-    const snap = await this.store.getSnapshot();
-    const call = snap.calls.find(
-      (c) => c.id === callId && c.workspaceId === workspaceId && !c.deletedAt
-    );
+    const row = await this.store.prisma.call.findFirst({
+      where: { id: callId, workspaceId, deletedAt: null },
+    });
+    const call = row ? mapCallRow(row) : null;
     if (!call || !call.recording || (actor.role !== 'ADMIN' && call.userId !== actor.id)) {
       throw createAppError(404, 'NOT_FOUND', 'Recording not found.');
     }
@@ -267,15 +334,13 @@ export class RecordingService {
       getJwtSecret(),
       120
     );
-    await this.store.withTransaction((db) => {
-      appendAudit(db, {
-        workspaceId,
-        actor,
-        action: 'recording.accessed',
-        resourceType: 'recording',
-        resourceId: call.recording!.id,
-        metadata: { callId: call.id },
-      });
+    await createAuditLog(this.store.prisma, {
+      workspaceId,
+      actor,
+      action: 'recording.accessed',
+      resourceType: 'recording',
+      resourceId: call.recording.id,
+      metadata: { callId: call.id },
     });
     const encodedCallId = encodeURIComponent(call.id);
     const encodedGrant = encodeURIComponent(signedToken);
@@ -335,20 +400,18 @@ export class RecordingService {
       throw createAppError(401, 'UNAUTHENTICATED', 'Playback grant required.');
     }
 
-    const actor = await this.store.findActiveUserById(userId, workspaceId);
-    const snap = await this.store.getSnapshot();
-    const call = snap.calls.find(
-      (c) => c.id === input.callId && c.workspaceId === workspaceId && !c.deletedAt
-    );
+    const [actor, callRow] = await Promise.all([
+      this.store.findActiveUserById(userId, workspaceId),
+      this.store.prisma.call.findFirst({
+        where: { id: input.callId, workspaceId, deletedAt: null },
+      }),
+    ]);
+    const call = callRow ? mapCallRow(callRow) : null;
     if (!actor || !call || !call.recording || (actor.role !== 'ADMIN' && call.userId !== actor.id)) {
       throw createAppError(404, 'NOT_FOUND', 'Recording not found.');
     }
 
-    let buffer: Buffer;
-    let contentType = 'audio/wav';
-    let ext = 'wav';
     const segments = call.recording.segments || [];
-
     if (call.recording.hasRealAudio && segments.length > 0) {
       const targetSeg = segments.find((s) => s.index === input.segmentIndex) || segments[0];
       const storedSegment = await this.store.getRecordingAudioSegment(call.id, targetSeg.filename);
@@ -359,18 +422,20 @@ export class RecordingService {
         });
         throw createAppError(404, 'RECORDING_SEGMENT_MISSING', 'Recording audio data was not found in PostgreSQL.');
       }
-      buffer = storedSegment.data;
-      contentType = storedSegment.mimeType || targetSeg.mimeType || 'audio/webm';
-      ext = mimeToExt(contentType);
-    } else {
-      throw createAppError(
-        404,
-        'RECORDING_AUDIO_UNAVAILABLE',
-        'No real recording audio has been captured or delivered by the telephony provider for this call.'
-      );
+      const contentType = storedSegment.mimeType || targetSeg.mimeType || 'audio/webm';
+      return {
+        buffer: storedSegment.data,
+        contentType,
+        ext: mimeToExt(contentType),
+        safeFileLabel: sanitizeSegmentToken(call.id),
+      };
     }
 
-    return { buffer, contentType, ext, safeFileLabel: sanitizeSegmentToken(call.id) };
+    throw createAppError(
+      404,
+      'RECORDING_AUDIO_UNAVAILABLE',
+      'No real recording audio has been captured or delivered by the telephony provider for this call.'
+    );
   }
 }
 
@@ -400,10 +465,14 @@ export async function ingestProviderRecordingMedia(
     data: buffer,
   });
 
-  await store.withTransaction((db) => {
-    const call = db.calls.find((c) => c.id === input.callId && c.workspaceId === input.workspaceId);
-    if (!call) return;
-    const nowIso = new Date().toISOString();
+  await store.withDbTransaction(async (tx) => {
+    const row = await tx.call.findFirst({
+      where: { id: input.callId, workspaceId: input.workspaceId },
+    });
+    if (!row) return;
+    const call = mapCallRow(row);
+    const now = new Date();
+    const nowIso = now.toISOString();
     if (!call.recording) {
       call.recording = {
         id: `rec_${crypto.randomUUID().slice(0, 8)}`,
@@ -444,8 +513,19 @@ export async function ingestProviderRecordingMedia(
     call.recording.format = ext === 'wav' ? 'wav' : ext === 'mp3' ? 'mp3' : 'webm';
     call.recording.durationSeconds = input.durationSeconds ?? call.recording.durationSeconds;
     call.recording.events = call.recording.events || [];
-    call.recording.events.push({ type: 'stop', at: nowIso, detail: 'Live provider recording archived to PostgreSQL' });
-    call.updatedAt = nowIso;
+    call.recording.events.push({
+      type: 'stop',
+      at: nowIso,
+      detail: 'Live provider recording archived to PostgreSQL',
+    });
+
+    await tx.call.update({
+      where: { id: call.id },
+      data: {
+        recordingJson: asNullableJson(call.recording),
+        updatedAt: now,
+      },
+    });
   });
   return true;
 }

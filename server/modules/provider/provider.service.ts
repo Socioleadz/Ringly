@@ -1,9 +1,10 @@
 import crypto from 'crypto';
-import { RinglyStore } from '../../database/index.ts';
+import type { RinglyStore } from '../../database/index.ts';
+import { asJson, asNullableJson, mapCallerIdRow, mapProviderConnectionRow } from '../../database/mappers.ts';
 import type { CallerIdNumber, User } from '../../database/types.ts';
 import { getProviderAdapter } from '../../providers/adapters.ts';
 import { createAppError } from '../../utils/appError.ts';
-import { appendAudit } from '../../utils/audit.ts';
+import { createAuditLog } from '../../utils/audit.ts';
 import { decryptSecret, encryptSecret } from '../../utils/crypto.ts';
 import { normalizePhoneE164 } from '../../utils/phone.ts';
 
@@ -31,33 +32,44 @@ export class ProviderService {
     }
   ) {
     // Save merged encrypted credentials first; verify against the provider's live API before marking connected.
-    const saved = await this.store.withTransaction((db) => {
-      const conn = db.providerConnections.find((p) => p.id === id && p.workspaceId === workspaceId);
-      if (!conn) throw createAppError(404, 'PROVIDER_NOT_FOUND', 'Provider connection not found.');
+    const saved = await this.store.withDbTransaction(async (tx) => {
+      const existingRow = await tx.providerConnection.findFirst({
+        where: { id, workspaceId },
+      });
+      if (!existingRow) throw createAppError(404, 'PROVIDER_NOT_FOUND', 'Provider connection not found.');
 
-      conn.mode = 'live';
-      if (input.enabled !== undefined) conn.enabled = input.enabled;
-      if (input.providerSpendCapUsd !== undefined) conn.providerSpendCapUsd = input.providerSpendCapUsd;
-      if (input.geoPermissionsConfigured !== undefined) conn.geoPermissionsConfigured = input.geoPermissionsConfigured;
+      const data: Record<string, unknown> = {
+        mode: 'live',
+        updatedAt: new Date(),
+      };
+      if (input.enabled !== undefined) data.enabled = input.enabled;
+      if (input.providerSpendCapUsd !== undefined) data.providerSpendCapUsd = input.providerSpendCapUsd;
+      if (input.geoPermissionsConfigured !== undefined) data.geoPermissionsConfigured = input.geoPermissionsConfigured;
 
       let mergedCreds: Record<string, string> | null = null;
       if (input.credentials && Object.keys(input.credentials).length > 0) {
-        const existing = safeDecryptCreds(conn.encryptedCredentials);
-        mergedCreds = { ...existing };
+        const existingCreds = safeDecryptCreds(existingRow.encryptedCredentials);
+        mergedCreds = { ...existingCreds };
         for (const [k, v] of Object.entries(input.credentials)) {
           if (v && v.trim().length > 0) {
             mergedCreds[k] = v.trim();
           }
         }
-        conn.encryptedCredentials = encryptSecret(JSON.stringify(mergedCreds));
-        conn.credentialFieldsConfigured = Object.keys(mergedCreds).filter((k) => Boolean(mergedCreds![k]));
+        data.encryptedCredentials = encryptSecret(JSON.stringify(mergedCreds));
+        data.credentialFieldsConfigured = Object.keys(mergedCreds).filter((k) => Boolean(mergedCreds![k]));
         // Do NOT blindly mark connected until live verification passes.
-        conn.status = 'unconfigured';
-        conn.lastError = null;
+        data.status = 'unconfigured';
+        data.lastError = null;
       }
 
-      conn.updatedAt = new Date().toISOString();
-      appendAudit(db, {
+      const conn = mapProviderConnectionRow(
+        await tx.providerConnection.update({
+          where: { id: existingRow.id },
+          data,
+        })
+      );
+
+      await createAuditLog(tx, {
         workspaceId,
         actor,
         action: 'provider.updated',
@@ -90,31 +102,41 @@ export class ProviderService {
   }
 
   async verifyProvider(workspaceId: string, actor: User, id: string) {
-    const snap = await this.store.getSnapshot();
-    const conn = snap.providerConnections.find((p) => p.id === id && p.workspaceId === workspaceId);
-    if (!conn) throw createAppError(404, 'PROVIDER_NOT_FOUND', 'Provider connection not found.');
+    const connRow = await this.store.prisma.providerConnection.findFirst({
+      where: { id, workspaceId },
+    });
+    if (!connRow) throw createAppError(404, 'PROVIDER_NOT_FOUND', 'Provider connection not found.');
 
-    const creds = safeDecryptCreds(conn.encryptedCredentials);
-    const adapter = getProviderAdapter(conn.providerId);
+    const creds = safeDecryptCreds(connRow.encryptedCredentials);
+    const adapter = getProviderAdapter(connRow.providerId);
     const result = await adapter.verifyCredentials(creds);
 
-    const updated = await this.store.withTransaction((db) => {
-      const target = db.providerConnections.find((p) => p.id === id && p.workspaceId === workspaceId)!;
-      const nowIso = new Date().toISOString();
-      target.mode = 'live';
-      if (result.verified) {
-        target.status = 'connected';
-        target.lastVerifiedAt = nowIso;
-        target.lastError = null;
-        if (result.capabilitiesDetected) {
-          target.voiceCapabilitiesJson = result.capabilitiesDetected;
-        }
-      } else {
-        target.status = 'error';
-        target.lastError = result.error || 'Provider credential verification failed.';
-      }
-      target.updatedAt = nowIso;
-      appendAudit(db, {
+    const updated = await this.store.withDbTransaction(async (tx) => {
+      const now = new Date();
+      const target = mapProviderConnectionRow(
+        await tx.providerConnection.update({
+          where: { id: connRow.id },
+          data: result.verified
+            ? {
+                mode: 'live',
+                status: 'connected',
+                lastVerifiedAt: now,
+                lastError: null,
+                ...(result.capabilitiesDetected
+                  ? { voiceCapabilitiesJson: asJson(result.capabilitiesDetected) }
+                  : {}),
+                updatedAt: now,
+              }
+            : {
+                mode: 'live',
+                status: 'error',
+                lastError: result.error || 'Provider credential verification failed.',
+                updatedAt: now,
+              },
+        })
+      );
+
+      await createAuditLog(tx, {
         workspaceId,
         actor,
         action: result.verified ? 'provider.verified' : 'provider.verification_failed',
@@ -144,17 +166,28 @@ export class ProviderService {
   }
 
   async clearCredentials(workspaceId: string, actor: User, id: string) {
-    return this.store.withTransaction((db) => {
-      const conn = db.providerConnections.find((p) => p.id === id && p.workspaceId === workspaceId);
-      if (!conn) throw createAppError(404, 'PROVIDER_NOT_FOUND', 'Provider connection not found.');
-      conn.encryptedCredentials = null;
-      conn.credentialFieldsConfigured = [];
-      conn.status = 'unconfigured';
-      conn.lastVerifiedAt = null;
-      conn.lastError = null;
-      conn.voiceCapabilitiesJson = null;
-      conn.updatedAt = new Date().toISOString();
-      appendAudit(db, {
+    return this.store.withDbTransaction(async (tx) => {
+      const existing = await tx.providerConnection.findFirst({
+        where: { id, workspaceId },
+        select: { id: true, providerId: true },
+      });
+      if (!existing) throw createAppError(404, 'PROVIDER_NOT_FOUND', 'Provider connection not found.');
+
+      const conn = mapProviderConnectionRow(
+        await tx.providerConnection.update({
+          where: { id: existing.id },
+          data: {
+            encryptedCredentials: null,
+            credentialFieldsConfigured: [],
+            status: 'unconfigured',
+            lastVerifiedAt: null,
+            lastError: null,
+            voiceCapabilitiesJson: asNullableJson(null),
+            updatedAt: new Date(),
+          },
+        })
+      );
+      await createAuditLog(tx, {
         workspaceId,
         actor,
         action: 'provider.credentials_cleared',
@@ -189,47 +222,53 @@ export class ProviderService {
     const norm = normalizePhoneE164(input.phone, 'US');
     if (!norm.valid) throw createAppError(400, 'INVALID_PHONE', norm.error || 'Invalid caller ID.');
 
-    return this.store.withTransaction((db) => {
-      const conn = db.providerConnections.find(
-        (p) => p.id === input.providerConnectionId && p.workspaceId === workspaceId
-      );
+    return this.store.withDbTransaction(async (tx) => {
+      const conn = await tx.providerConnection.findFirst({
+        where: { id: input.providerConnectionId, workspaceId },
+      });
       if (!conn) throw createAppError(404, 'PROVIDER_NOT_FOUND', 'Provider connection not found.');
-      const now = new Date().toISOString();
-      const rec: CallerIdNumber = {
-        id: `cid_${crypto.randomUUID().slice(0, 8)}`,
-        workspaceId,
-        providerConnectionId: conn.id,
-        providerId: conn.providerId,
-        phoneE164: norm.e164,
-        label: input.label.trim(),
-        country: norm.country || 'US',
-        numberType: input.numberType,
-        providerNumberSid: input.providerNumberSid ?? null,
-        webhookConfigured: false,
-        voiceCapabilitiesJson: null,
-        inboundCapable: true,
-        outboundCapable: true,
-        approvedForOutbound: input.approvedForOutbound,
-        approvedByUserId: input.approvedForOutbound ? actor.id : null,
-        approvedAt: input.approvedForOutbound ? now : null,
-        status: input.approvedForOutbound ? 'active' : 'pending_approval',
-        // Global phone number availability — no individual user assignments.
-        assignedUserIds: [],
-        isSharedPool: true,
-        permittedCountries: input.permittedCountries,
-        providerPermittedCountries: conn.geoPermissionsConfigured,
-        rateVerified: true,
-        createdAt: now,
-        updatedAt: now,
-      };
-      db.callerIds.push(rec);
-      appendAudit(db, {
+
+      const now = new Date();
+      const row = await tx.callerIdNumber.create({
+        data: {
+          id: `cid_${crypto.randomUUID().slice(0, 8)}`,
+          workspaceId,
+          providerConnectionId: conn.id,
+          providerId: conn.providerId,
+          phoneE164: norm.e164,
+          label: input.label.trim(),
+          country: norm.country || 'US',
+          numberType: input.numberType,
+          providerNumberSid: input.providerNumberSid ?? null,
+          webhookConfigured: false,
+          inboundCapable: true,
+          outboundCapable: true,
+          approvedForOutbound: input.approvedForOutbound,
+          approvedByUserId: input.approvedForOutbound ? actor.id : null,
+          approvedAt: input.approvedForOutbound ? now : null,
+          status: input.approvedForOutbound ? 'active' : 'pending_approval',
+          // Global phone number availability — no individual user assignments.
+          assignedUserIds: [],
+          isSharedPool: true,
+          permittedCountries: input.permittedCountries,
+          providerPermittedCountries: conn.geoPermissionsConfigured || [],
+          rateVerified: true,
+          createdAt: now,
+          updatedAt: now,
+        },
+      });
+      const rec = mapCallerIdRow(row);
+      await createAuditLog(tx, {
         workspaceId,
         actor,
         action: 'caller_id.registered',
         resourceType: 'caller_id',
         resourceId: rec.id,
-        metadata: { phoneE164: rec.phoneE164, providerId: rec.providerId, permittedCountries: rec.permittedCountries },
+        metadata: {
+          phoneE164: rec.phoneE164,
+          providerId: rec.providerId,
+          permittedCountries: rec.permittedCountries,
+        },
       });
       return rec;
     });
@@ -249,24 +288,39 @@ export class ProviderService {
       providerPermittedCountries?: string[];
     }
   ) {
-    return this.store.withTransaction((db) => {
-      const cid = db.callerIds.find((c) => c.id === id && c.workspaceId === workspaceId);
-      if (!cid) throw createAppError(404, 'CALLER_ID_NOT_FOUND', 'Caller ID not found.');
+    return this.store.withDbTransaction(async (tx) => {
+      const existing = await tx.callerIdNumber.findFirst({
+        where: { id, workspaceId },
+      });
+      if (!existing) throw createAppError(404, 'CALLER_ID_NOT_FOUND', 'Caller ID not found.');
+
+      const now = new Date();
+      const data: Record<string, unknown> = {
+        // Keep numbers globally available across the workspace.
+        isSharedPool: true,
+        assignedUserIds: [],
+        updatedAt: now,
+      };
       if (input.approvedForOutbound !== undefined) {
-        cid.approvedForOutbound = input.approvedForOutbound;
-        cid.approvedByUserId = input.approvedForOutbound ? actor.id : null;
-        cid.approvedAt = input.approvedForOutbound ? new Date().toISOString() : null;
-        cid.status = input.approvedForOutbound ? 'active' : 'pending_approval';
+        data.approvedForOutbound = input.approvedForOutbound;
+        data.approvedByUserId = input.approvedForOutbound ? actor.id : null;
+        data.approvedAt = input.approvedForOutbound ? now : null;
+        data.status = input.approvedForOutbound ? 'active' : 'pending_approval';
       }
-      if (input.status !== undefined) cid.status = input.status;
-      if (input.providerNumberSid !== undefined) cid.providerNumberSid = input.providerNumberSid;
-      // Keep numbers globally available across the workspace.
-      cid.isSharedPool = true;
-      cid.assignedUserIds = [];
-      if (input.permittedCountries !== undefined) cid.permittedCountries = input.permittedCountries;
-      if (input.providerPermittedCountries !== undefined) cid.providerPermittedCountries = input.providerPermittedCountries;
-      cid.updatedAt = new Date().toISOString();
-      appendAudit(db, {
+      if (input.status !== undefined) data.status = input.status;
+      if (input.providerNumberSid !== undefined) data.providerNumberSid = input.providerNumberSid;
+      if (input.permittedCountries !== undefined) data.permittedCountries = input.permittedCountries;
+      if (input.providerPermittedCountries !== undefined) {
+        data.providerPermittedCountries = input.providerPermittedCountries;
+      }
+
+      const cid = mapCallerIdRow(
+        await tx.callerIdNumber.update({
+          where: { id: existing.id },
+          data,
+        })
+      );
+      await createAuditLog(tx, {
         workspaceId,
         actor,
         action: 'caller_id.updated',

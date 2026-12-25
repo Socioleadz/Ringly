@@ -1,41 +1,36 @@
 import crypto from 'crypto';
+import type { PrismaClient } from '@prisma/client';
 import { getPrisma } from './prisma.ts';
-import { loadDatabaseFromTx, mapUserRow, persistDatabaseDiffToTx } from './mappers.ts';
-import type { RinglyDatabase, User } from './types.ts';
+import { mapUserRow, type PrismaTx } from './mappers.ts';
+import type { User } from './types.ts';
 import { logger } from '../utils/logger.ts';
 
-// Advisory transaction lock key ensuring global mutual exclusion across multiple Node instances
-// for concurrent call reservations, caller-ID locks, and spending-cap holds.
-const RINGLY_TX_LOCK_KEY = 739104281;
-
 /**
- * Strict Neon PostgreSQL-backed store.
- * - ZERO local disk persistence (no JSON files, no .data/ directory).
- * - ZERO in-memory cache across requests.
- * - ZERO silent fallbacks: any database failure rolls back the transaction and throws loudly.
+ * Direct Neon PostgreSQL store backed by Prisma.
+ * - ZERO full-database snapshots.
+ * - ZERO structuredClone() or diffing across tables.
+ * - ZERO local disk persistence or in-memory cross-request caches.
+ * - Uses targeted Prisma queries and scoped PostgreSQL transactions.
  */
 export class PgRinglyStore {
+  get prisma(): PrismaClient {
+    return getPrisma();
+  }
+
   /**
-   * Executes a multi-step business mutation inside an atomic PostgreSQL transaction
-   * protected by a transaction-scoped advisory lock.
+   * Executes targeted multi-step mutations inside an atomic PostgreSQL transaction.
+   * Loads only the rows the caller explicitly queries.
    */
-  async withTransaction<T>(fn: (db: RinglyDatabase) => Promise<T> | T): Promise<T> {
+  async withDbTransaction<T>(
+    fn: (tx: PrismaTx) => Promise<T>,
+    options: { maxWait?: number; timeout?: number } = {}
+  ): Promise<T> {
     const prisma = getPrisma();
     try {
-      return await prisma.$transaction(
-        async (tx) => {
-          await tx.$executeRaw`SELECT pg_advisory_xact_lock(${RINGLY_TX_LOCK_KEY})`;
-          const working = await loadDatabaseFromTx(tx);
-          const before = structuredClone(working);
-          const result = await fn(working);
-          await persistDatabaseDiffToTx(tx, before, working);
-          return result;
-        },
-        {
-          maxWait: 10_000,
-          timeout: 25_000,
-        }
-      );
+      return await prisma.$transaction(fn, {
+        maxWait: options.maxWait ?? 10_000,
+        timeout: options.timeout ?? 25_000,
+      });
     } catch (err) {
       logger.error('PostgreSQL transaction failed and was rolled back', {
         error: err instanceof Error ? err.message : String(err),
@@ -45,11 +40,35 @@ export class PgRinglyStore {
   }
 
   /**
-   * Reads a fresh snapshot directly from Neon PostgreSQL (never cached in memory).
+   * Executes a concurrency-critical mutation inside an atomic PostgreSQL transaction
+   * protected by a workspace-scoped transaction advisory lock (e.g., call-line reservation,
+   * spending-cap holds, single-company registration, last-admin protection).
+   * Unrelated workspaces and non-locking CRUD endpoints never block each other.
    */
-  async getSnapshot(): Promise<RinglyDatabase> {
+  async withWorkspaceLock<T>(
+    lockKey: string,
+    fn: (tx: PrismaTx) => Promise<T>,
+    options: { maxWait?: number; timeout?: number } = {}
+  ): Promise<T> {
     const prisma = getPrisma();
-    return prisma.$transaction((tx) => loadDatabaseFromTx(tx));
+    try {
+      return await prisma.$transaction(
+        async (tx) => {
+          await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtext(${lockKey}))`;
+          return fn(tx);
+        },
+        {
+          maxWait: options.maxWait ?? 10_000,
+          timeout: options.timeout ?? 25_000,
+        }
+      );
+    } catch (err) {
+      logger.error('PostgreSQL locked transaction failed and was rolled back', {
+        lockKey,
+        error: err instanceof Error ? err.message : String(err),
+      });
+      throw err;
+    }
   }
 
   /**

@@ -1,7 +1,8 @@
-import { getWorkspaceCompanyProfile, RinglyStore } from '../../database/index.ts';
+import { getWorkspaceCompanyProfile, type RinglyStore } from '../../database/index.ts';
+import { asJson, mapRecordingPolicyRow, mapWorkspaceRow } from '../../database/mappers.ts';
 import type { RecordingPolicy, User, WorkspaceSettings } from '../../database/types.ts';
 import { createAppError } from '../../utils/appError.ts';
-import { appendAudit } from '../../utils/audit.ts';
+import { createAuditLog } from '../../utils/audit.ts';
 
 export class ComplianceService {
   constructor(private readonly store: RinglyStore) {}
@@ -16,33 +17,52 @@ export class ComplianceService {
       settings?: Partial<WorkspaceSettings>;
     }
   ) {
-    return this.store.withTransaction((db) => {
-      const ws = db.workspaces.find((w) => w.id === workspaceId)!;
+    return this.store.withDbTransaction(async (tx) => {
+      const wsRow = await tx.workspace.findUnique({ where: { id: workspaceId } });
+      if (!wsRow) throw createAppError(404, 'WORKSPACE_NOT_FOUND', 'Workspace not found.');
+      const ws = mapWorkspaceRow(wsRow);
+      const now = new Date();
+
+      let nextName = ws.name;
+      let nextProfile = ws.companyProfile;
       if (input.workspaceName !== undefined) {
-        ws.name = input.workspaceName.trim();
+        nextName = input.workspaceName.trim();
         const profile = getWorkspaceCompanyProfile(ws);
-        ws.companyProfile = {
+        nextProfile = {
           ...profile,
-          name: ws.name,
-          updatedAt: new Date().toISOString(),
+          name: nextName,
+          updatedAt: now.toISOString(),
           updatedByUserId: actor.id,
         };
       }
-      if (input.outboundSuspended !== undefined) ws.outboundSuspended = input.outboundSuspended;
-      if (input.outboundSuspendedReason !== undefined) ws.outboundSuspendedReason = input.outboundSuspendedReason;
-      if (input.settings) {
-        ws.settings = { ...ws.settings, ...input.settings };
-      }
-      ws.updatedAt = new Date().toISOString();
-      appendAudit(db, {
-        workspaceId: ws.id,
+
+      const nextSettings = input.settings ? { ...ws.settings, ...input.settings } : ws.settings;
+      const updated = mapWorkspaceRow(
+        await tx.workspace.update({
+          where: { id: workspaceId },
+          data: {
+            name: nextName,
+            outboundSuspended: input.outboundSuspended ?? ws.outboundSuspended,
+            outboundSuspendedReason:
+              input.outboundSuspendedReason !== undefined
+                ? input.outboundSuspendedReason
+                : ws.outboundSuspendedReason,
+            settingsJson: asJson(nextSettings),
+            companyProfileJson: asJson(nextProfile ?? getWorkspaceCompanyProfile(ws)),
+            updatedAt: now,
+          },
+        })
+      );
+
+      await createAuditLog(tx, {
+        workspaceId: updated.id,
         actor,
         action: 'workspace.settings_updated',
         resourceType: 'workspace',
-        resourceId: ws.id,
-        metadata: { outboundSuspended: ws.outboundSuspended },
+        resourceId: updated.id,
+        metadata: { outboundSuspended: updated.outboundSuspended },
       });
-      return ws;
+      return updated;
     });
   }
 
@@ -57,29 +77,40 @@ export class ComplianceService {
       legalApprovalNote?: string;
     }
   ) {
-    return this.store.withTransaction((db) => {
-      const pol = db.recordingPolicies.find((p) => p.id === id && p.workspaceId === workspaceId);
-      if (!pol) throw createAppError(404, 'POLICY_NOT_FOUND', 'Recording policy not found.');
-      if (input.enabled !== undefined) pol.enabled = input.enabled;
-      if (input.consentMethod !== undefined) pol.consentMethod = input.consentMethod;
-      if (input.announcementText !== undefined) pol.announcementText = input.announcementText;
-      if (input.legalApprovalNote !== undefined) pol.legalApprovalNote = input.legalApprovalNote;
-      pol.version += 1;
-      pol.updatedAt = new Date().toISOString();
-      appendAudit(db, {
+    return this.store.withDbTransaction(async (tx) => {
+      const existing = await tx.recordingPolicy.findFirst({
+        where: { id, workspaceId },
+      });
+      if (!existing) throw createAppError(404, 'POLICY_NOT_FOUND', 'Recording policy not found.');
+
+      const updated = mapRecordingPolicyRow(
+        await tx.recordingPolicy.update({
+          where: { id: existing.id },
+          data: {
+            enabled: input.enabled ?? existing.enabled,
+            consentMethod: input.consentMethod ?? existing.consentMethod,
+            announcementText: input.announcementText ?? existing.announcementText,
+            legalApprovalNote: input.legalApprovalNote ?? existing.legalApprovalNote,
+            version: existing.version + 1,
+            updatedAt: new Date(),
+          },
+        })
+      );
+
+      await createAuditLog(tx, {
         workspaceId,
         actor,
         action: 'recording_policy.updated',
         resourceType: 'recording_policy',
-        resourceId: pol.id,
+        resourceId: updated.id,
         metadata: {
-          jurisdiction: pol.jurisdiction,
-          version: pol.version,
-          consentMethod: pol.consentMethod,
-          enabled: pol.enabled,
+          jurisdiction: updated.jurisdiction,
+          version: updated.version,
+          consentMethod: updated.consentMethod,
+          enabled: updated.enabled,
         },
       });
-      return pol;
+      return updated;
     });
   }
 }
